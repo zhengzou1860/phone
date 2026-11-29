@@ -9,11 +9,38 @@ func expect(_ condition: Bool, _ message: String) {
     print("RESTORE-CASE PASS \(message)")
 }
 
-func solidImage(width: Int, height: Int, red: Double, green: Double, blue: Double) throws -> CGImage {
-    let canvas = try RestorePixelCanvas(width: width, height: height)
-    canvas.context.setFillColor(CGColor(red: red, green: green, blue: blue, alpha: 1))
-    canvas.context.fill(CGRect(x: 0, y: 0, width: width, height: height))
-    return try canvas.makeImage()
+func solidImage(width: Int, height: Int, red: UInt8, green: UInt8, blue: UInt8) throws -> CGImage {
+    let bytesPerRow = ((width * 4 + 15) / 16) * 16
+    guard let data = NSMutableData(length: bytesPerRow * height) else {
+        throw RestoreError.fileOperation("无法分配纯色测试图")
+    }
+    let bytes = data.mutableBytes.assumingMemoryBound(to: UInt8.self)
+    for y in 0..<height {
+        for x in 0..<width {
+            let offset = y * bytesPerRow + x * 4
+            bytes[offset] = red
+            bytes[offset + 1] = green
+            bytes[offset + 2] = blue
+            bytes[offset + 3] = 255
+        }
+    }
+    guard let provider = CGDataProvider(data: data as CFData),
+          let image = CGImage(
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bitsPerPixel: 32,
+            bytesPerRow: bytesPerRow,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGBitmapInfo(rawValue: CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.premultipliedLast.rawValue),
+            provider: provider,
+            decode: nil,
+            shouldInterpolate: false,
+            intent: .defaultIntent
+          ) else {
+        throw RestoreError.fileOperation("无法创建纯色测试图")
+    }
+    return image
 }
 
 func quadrantImage(width: Int, height: Int) throws -> CGImage {
@@ -341,8 +368,8 @@ expect(alignedTopLeft.0 > 240 && alignedTopLeft.1 == 0 && alignedTopLeft.2 == 0,
 expect(alignedTopRight.0 == 0 && alignedTopRight.1 > 240 && alignedTopRight.2 == 0, "aligned face preserves the upper-right source quadrant (\(alignedTopRight))")
 expect(alignedBottomLeft.0 == 0 && alignedBottomLeft.1 == 0 && alignedBottomLeft.2 > 240, "aligned face preserves the lower-left source quadrant (\(alignedBottomLeft))")
 expect(alignedBottomRight.0 > 240 && alignedBottomRight.1 > 240 && alignedBottomRight.2 == 0, "aligned face preserves the lower-right source quadrant (\(alignedBottomRight))")
-let pasteSource = try solidImage(width: 128, height: 128, red: 1, green: 0, blue: 0)
-let pastePatch = try solidImage(width: 64, height: 64, red: 0, green: 1, blue: 0)
+let pasteSource = try solidImage(width: 128, height: 128, red: 255, green: 0, blue: 0)
+let pastePatch = try solidImage(width: 64, height: 64, red: 0, green: 255, blue: 0)
 let pasteCanvas = try RestorePixelCanvas(width: 256, height: 256, source: pasteSource)
 let pasteTemplate = RestoreFaceMath.template.map { CGPoint(x: $0.x / 8, y: $0.y / 8) }
 let pasteTransform = RestoreFaceMath.similarityTransform(
@@ -386,7 +413,7 @@ expect(RestoreFaceMath.featherAlpha(pixelX: 256, pixelY: 10, size: 512) < Restor
 let faceMask = try RestoreFaceMath.featherMask(size: 64)
 expect(faceMask.width == 64 && faceMask.height == 64, "face feather mask matches the inference patch dimensions")
 let amplificationBase = try solidImage(width: 8, height: 8, red: 0, green: 0, blue: 0)
-let amplificationModel = try solidImage(width: 8, height: 8, red: 100.0 / 255, green: 50.0 / 255, blue: 25.0 / 255)
+let amplificationModel = try solidImage(width: 8, height: 8, red: 100, green: 50, blue: 25)
 let amplified = try RestoreFaceMath.amplifiedRestoration(restored: amplificationModel, aligned: amplificationBase, strength: 1.35)
 let amplifiedCanvas = try RestorePixelCanvas(width: 8, height: 8, source: amplified)
 let amplifiedPixel = canvasPixel(amplifiedCanvas, x: 4, y: 4)
