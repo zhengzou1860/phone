@@ -275,7 +275,7 @@ expect(faceSources.allSatisfy { $0.hasSuffix("/gfpgan-mlprogram.zip") }, "GFPGAN
 let landmarkCenter = RestoreFaceMath.imagePoint(CGPoint(x: 0.5, y: 0.5), faceBox: CGRect(x: 0.25, y: 0.25, width: 0.5, height: 0.5), imageSize: CGSize(width: 1000, height: 800))
 expect(abs(landmarkCenter.x - 500) < 0.0001 && abs(landmarkCenter.y - 400) < 0.0001, "Vision landmarks map into upper-left image coordinates")
 let landmarkOffset = RestoreFaceMath.imagePoint(CGPoint(x: 0.6, y: 0.7), faceBox: CGRect(x: 0.25, y: 0.25, width: 0.5, height: 0.5), imageSize: CGSize(width: 1000, height: 800))
-expect(abs(landmarkOffset.x - 600) < 0.0001 && abs(landmarkOffset.y - 240) < 0.0001, "Vision landmark offsets are not rescaled by the face bounding box")
+expect(abs(landmarkOffset.x - 550) < 0.0001 && abs(landmarkOffset.y - 360) < 0.0001, "Vision landmark offsets are normalized within the face bounding box")
 let identityFace = RestoreFaceMath.similarityTransform(from: RestoreFaceMath.template)!
 expect(abs(identityFace.matrix.a - 1) < 0.000001 && abs(identityFace.matrix.d - 1) < 0.000001 && abs(identityFace.matrix.tx) < 0.000001 && abs(identityFace.matrix.ty) < 0.000001, "face alignment identity transform preserves the 512px template")
 let scaledFaceSource = RestoreFaceMath.template.map { CGPoint(x: $0.x * 0.4 + 300, y: $0.y * 0.4 - 80) }
@@ -355,6 +355,27 @@ expect(RestoreFaceMath.featherAlpha(pixelX: 256, pixelY: 1, size: 512) < 1, "fac
 expect(RestoreFaceMath.featherAlpha(pixelX: 256, pixelY: 10, size: 512) < RestoreFaceMath.featherAlpha(pixelX: 256, pixelY: 80, size: 512), "face feather fades continuously toward the forehead")
 let faceMask = try RestoreFaceMath.featherMask(size: 64)
 expect(faceMask.width == 64 && faceMask.height == 64, "face feather mask matches the inference patch dimensions")
+let contourTransform = RestoreFaceTransform(
+    matrix: CGAffineTransform(a: 2, b: 0, c: 0, d: 2, tx: 8, ty: 12),
+    scale: 2
+)
+let faceContour = [
+    CGPoint(x: 10, y: 10), CGPoint(x: 30, y: 10),
+    CGPoint(x: 30, y: 30), CGPoint(x: 10, y: 30)
+]
+let contourMask = try RestoreFaceMath.contourMask(size: 128, contour: faceContour, transform: contourTransform)
+let contourCanvas = try RestorePixelCanvas(width: 128, height: 128, source: contourMask)
+expect(canvasPixel(contourCanvas, x: 48, y: 48).3 == 255, "face contour keeps the aligned facial interior opaque")
+expect(canvasPixel(contourCanvas, x: 110, y: 110).3 == 0, "face contour excludes forehead and background outside the transformed polygon")
+let contourOutsideEdge = canvasPixel(contourCanvas, x: 24, y: 48).3
+expect(contourOutsideEdge > 0 && contourOutsideEdge < 255, "face contour fades inward outside its transformed edge")
+let contourInsideEdge = canvasPixel(contourCanvas, x: 30, y: 48).3
+expect(contourInsideEdge > contourOutsideEdge, "face contour follows the transformed face geometry instead of a fixed ellipse")
+let chestContour = faceContour.map { CGPoint(x: $0.x, y: $0.y * 0.7) }
+let chestMask = try RestoreFaceMath.contourMask(size: 128, contour: chestContour, transform: contourTransform)
+let chestCanvas = try RestorePixelCanvas(width: 128, height: 128, source: chestMask)
+let chestAlpha = canvasPixel(chestCanvas, x: 40, y: 64).3
+expect(chestAlpha > 40 && chestAlpha < 65, "face contour keeps the upper-chest extension subtle")
 let encodedModelID = try JSONEncoder().encode(RestoreModelID.realESRGAN)
 let decodedModelID = try JSONDecoder().decode(RestoreModelID.self, from: encodedModelID)
 expect(decodedModelID == .realESRGAN, "selected super-resolution model survives Codable settings round trips")

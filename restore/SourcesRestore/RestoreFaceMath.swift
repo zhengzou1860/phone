@@ -61,11 +61,10 @@ enum RestoreFaceMath {
         )
     }
 
-    static func imagePoint(_ normalized: CGPoint, faceBox _: CGRect, imageSize: CGSize) -> CGPoint {
-        // Vision landmark points are normalized to the full image, not the face box.
+    static func imagePoint(_ normalized: CGPoint, faceBox: CGRect, imageSize: CGSize) -> CGPoint {
         CGPoint(
-            x: normalized.x * imageSize.width,
-            y: (1 - normalized.y) * imageSize.height
+            x: (faceBox.minX + normalized.x * faceBox.width) * imageSize.width,
+            y: (1 - (faceBox.minY + normalized.y * faceBox.height)) * imageSize.height
         )
     }
 
@@ -263,6 +262,112 @@ enum RestoreFaceMath {
             throw RestoreError.fileOperation("无法创建人脸融合蒙版")
         }
         return image
+    }
+
+    static func contourMask(size: Int, contour: [CGPoint], transform: RestoreFaceTransform) throws -> CGImage {
+        guard size > 0, size <= 2048, contour.count >= 3 else { throw RestoreError.invalidDimensions }
+        let polygon = contour
+            .filter { $0.x.isFinite && $0.y.isFinite }
+            .map { transform.apply($0) }
+        guard polygon.count >= 3, polygon.allSatisfy({ $0.x.isFinite && $0.y.isFinite }) else {
+            throw RestoreError.invalidDimensions
+        }
+        var minimumX = polygon[0].x
+        var maximumX = polygon[0].x
+        var minimumY = polygon[0].y
+        var maximumY = polygon[0].y
+        for point in polygon.dropFirst() {
+            minimumX = min(minimumX, point.x)
+            maximumX = max(maximumX, point.x)
+            minimumY = min(minimumY, point.y)
+            maximumY = max(maximumY, point.y)
+        }
+        guard maximumX > minimumX, maximumY > minimumY else { throw RestoreError.invalidDimensions }
+        let feather = Double(size) * 18 / 512
+        let chestUnit = Double(size) / 512
+        let startX = max(0, Int(min(minimumX - feather, 170 * chestUnit).rounded(.down)))
+        let endX = min(size, Int(max(maximumX + feather, 390 * chestUnit).rounded(.up)) + 1)
+        let startY = max(0, Int(min(minimumY - feather, 430 * chestUnit).rounded(.down)))
+        let endY = min(size, Int(max(maximumY + feather, 610 * chestUnit).rounded(.up)) + 1)
+        let bytesPerRow = ((size * 4 + 15) / 16) * 16
+        guard let data = NSMutableData(length: bytesPerRow * size) else {
+            throw RestoreError.fileOperation("无法创建人脸轮廓蒙版")
+        }
+        let bytes = data.mutableBytes.assumingMemoryBound(to: UInt8.self)
+        for y in startY..<endY {
+            for x in startX..<endX {
+                let point = CGPoint(x: Double(x) + 0.5, y: Double(y) + 0.5)
+                let distance = signedPolygonDistance(point, polygon: polygon)
+                let faceAlpha = smoothAlpha(distance, feather: feather)
+                let alpha = max(faceAlpha, chestMaskAlpha(point, size: size))
+                let value = UInt8((alpha * 255).rounded())
+                let offset = y * bytesPerRow + x * 4
+                bytes[offset] = value
+                bytes[offset + 1] = value
+                bytes[offset + 2] = value
+                bytes[offset + 3] = value
+            }
+        }
+        guard let provider = CGDataProvider(data: data as CFData),
+              let image = CGImage(
+                width: size,
+                height: size,
+                bitsPerComponent: 8,
+                bitsPerPixel: 32,
+                bytesPerRow: bytesPerRow,
+                space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGBitmapInfo(rawValue: CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.premultipliedLast.rawValue),
+                provider: provider,
+                decode: nil,
+                shouldInterpolate: false,
+                intent: .defaultIntent
+              ) else {
+            throw RestoreError.fileOperation("无法创建人脸轮廓蒙版")
+        }
+        return image
+    }
+
+    private static func smoothAlpha(_ distance: Double, feather: Double) -> Double {
+        guard feather > 0 else { return distance <= 0 ? 1 : 0 }
+        let value = max(0, min(1, (feather - distance) / (2 * feather)))
+        return value * value * (3 - 2 * value)
+    }
+
+    private static func signedPolygonDistance(_ point: CGPoint, polygon: [CGPoint]) -> Double {
+        var inside = false
+        var minimumDistance = Double.greatestFiniteMagnitude
+        for index in 0..<polygon.count {
+            let first = polygon[index]
+            let second = polygon[(index + 1) % polygon.count]
+            let deltaX = second.x - first.x
+            let deltaY = second.y - first.y
+            let lengthSquared = deltaX * deltaX + deltaY * deltaY
+            let projection = lengthSquared > 0
+                ? max(0, min(1, ((point.x - first.x) * deltaX + (point.y - first.y) * deltaY) / lengthSquared))
+                : 0
+            let nearestX = first.x + projection * deltaX
+            let nearestY = first.y + projection * deltaY
+            minimumDistance = min(minimumDistance, hypot(point.x - nearestX, point.y - nearestY))
+            if (first.y > point.y) != (second.y > point.y) {
+                let crossingX = first.x + (point.y - first.y) * deltaX / deltaY
+                if point.x < crossingX { inside.toggle() }
+            }
+        }
+        return (minimumDistance.squareRoot() * (inside ? -1 : 1))
+    }
+
+    private static func chestMaskAlpha(_ point: CGPoint, size: Int) -> Double {
+        let unit = Double(size) / 512
+        let horizontal = ramp(point.x - 170 * unit, length: 50 * unit)
+            * ramp(390 * unit - point.x, length: 50 * unit)
+        let vertical = ramp(point.y - 430 * unit, length: 90 * unit)
+            * ramp(610 * unit - point.y, length: 120 * unit)
+        return horizontal * vertical * 0.22
+    }
+
+    private static func ramp(_ value: Double, length: Double) -> Double {
+        guard length > 0 else { return value >= 0 ? 1 : 0 }
+        return max(0, min(1, value / length))
     }
 
     private static func center(of points: [CGPoint]) -> CGPoint {

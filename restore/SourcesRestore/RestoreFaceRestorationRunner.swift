@@ -41,13 +41,18 @@ enum RestoreFaceRestorationRunner {
         if observations.count > selected.count {
             RestoreJournal.line("人脸补全：检测到 \(observations.count) 张脸，本轮处理前 \(selected.count) 张")
         }
-        let mask = try RestoreFaceMath.featherMask(size: spec.tileSize)
         var completed = 0
         for (index, observation) in selected.enumerated() {
             try Task.checkCancellation()
             guard let transform = alignment(for: observation, source: source) else {
                 RestoreJournal.line("人脸补全：跳过五官 landmarks 不完整的脸 \(index + 1)")
                 continue
+            }
+            let mask: CGImage
+            if let contour = landmarkPoints(observation.landmarks?.faceContour, observation: observation, source: source), !contour.isEmpty {
+                mask = try RestoreFaceMath.contourMask(size: spec.tileSize, contour: contour, transform: transform)
+            } else {
+                mask = try RestoreFaceMath.featherMask(size: spec.tileSize)
             }
             RestoreJournal.line(String(
                 format: "人脸对齐：缩放 %.3f，旋转 %.1f°，平移 (%.1f, %.1f)",
