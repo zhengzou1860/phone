@@ -275,7 +275,7 @@ expect(faceSources.allSatisfy { $0.hasSuffix("/gfpgan-mlprogram.zip") }, "GFPGAN
 let landmarkCenter = RestoreFaceMath.imagePoint(CGPoint(x: 0.5, y: 0.5), faceBox: CGRect(x: 0.25, y: 0.25, width: 0.5, height: 0.5), imageSize: CGSize(width: 1000, height: 800))
 expect(abs(landmarkCenter.x - 500) < 0.0001 && abs(landmarkCenter.y - 400) < 0.0001, "Vision landmarks map into upper-left image coordinates")
 let landmarkOffset = RestoreFaceMath.imagePoint(CGPoint(x: 0.6, y: 0.7), faceBox: CGRect(x: 0.25, y: 0.25, width: 0.5, height: 0.5), imageSize: CGSize(width: 1000, height: 800))
-expect(abs(landmarkOffset.x - 550) < 0.0001 && abs(landmarkOffset.y - 360) < 0.0001, "Vision landmark offsets are normalized within the face bounding box")
+expect(abs(landmarkOffset.x - 550) < 0.0001 && abs(landmarkOffset.y - 320) < 0.0001, "Vision landmark offsets are normalized within the face bounding box")
 let identityFace = RestoreFaceMath.similarityTransform(from: RestoreFaceMath.template)!
 expect(abs(identityFace.matrix.a - 1) < 0.000001 && abs(identityFace.matrix.d - 1) < 0.000001 && abs(identityFace.matrix.tx) < 0.000001 && abs(identityFace.matrix.ty) < 0.000001, "face alignment identity transform preserves the 512px template")
 let scaledFaceSource = RestoreFaceMath.template.map { CGPoint(x: $0.x * 0.4 + 300, y: $0.y * 0.4 - 80) }
