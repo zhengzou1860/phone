@@ -136,7 +136,7 @@ enum RestoreFaceRestorationRunner {
                     contour: contour,
                     transform: RestoreFaceTransform(matrix: .identity, scale: 1)
                 )
-                RestoreJournal.line("人脸遮罩：使用 GFPGAN 输出轮廓，扩展至颈部和胸口")
+                RestoreJournal.line("人脸遮罩：使用 GFPGAN 输出轮廓，颈部和胸口边缘柔和羽化")
             } else if let contour = landmarkPoints(
                 observation.landmarks?.faceContour,
                 observation: observation,

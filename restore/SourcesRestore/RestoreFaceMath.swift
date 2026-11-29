@@ -330,8 +330,8 @@ enum RestoreFaceMath {
         }
         guard maximumX > minimumX, maximumY > minimumY else { throw RestoreError.invalidDimensions }
         let faceBox = CGRect(x: minimumX, y: minimumY, width: maximumX - minimumX, height: maximumY - minimumY)
-        let expansion = Double(size) * 0.035
-        let feather = Double(size) * 0.028
+        let expansion = Double(size) * 0.04
+        let feather = Double(size) * 0.04
         let faceWidth = Double(faceBox.width)
         let faceHeight = Double(faceBox.height)
         let startX = max(0, Int(min(minimumX - expansion - feather, Double(faceBox.minX) - faceWidth).rounded(.down)))
@@ -412,16 +412,17 @@ enum RestoreFaceMath {
         let faceHeight = Double(faceBox.height)
         let halfWidth = max(faceWidth * 0.82, 90 * unit)
         let top = Double(faceBox.maxY) - faceHeight * 0.12
-        let horizontal = ramp(Double(point.x) - (centerX - halfWidth), length: faceWidth * 0.20)
-            * ramp((centerX + halfWidth) - Double(point.x), length: faceWidth * 0.20)
-        let vertical = ramp(Double(point.y) - top, length: faceHeight * 0.18)
-            * ramp(Double(size) - 1 - Double(point.y), length: 10 * unit)
-        return horizontal * vertical * 0.68
+        let horizontal = ramp(Double(point.x) - (centerX - halfWidth), length: faceWidth * 0.30)
+            * ramp((centerX + halfWidth) - Double(point.x), length: faceWidth * 0.30)
+        let vertical = ramp(Double(point.y) - top, length: faceHeight * 0.24)
+            * ramp(Double(size) - 1 - Double(point.y), length: max(18 * unit, faceHeight * 0.18))
+        return horizontal * vertical * 0.60
     }
 
     private static func ramp(_ value: Double, length: Double) -> Double {
         guard length > 0 else { return value >= 0 ? 1 : 0 }
-        return max(0, min(1, value / length))
+        let clamped = max(0, min(1, value / length))
+        return clamped * clamped * (3 - 2 * clamped)
     }
 
     private static func center(of points: [CGPoint]) -> CGPoint {
