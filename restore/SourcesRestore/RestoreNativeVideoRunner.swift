@@ -174,7 +174,7 @@ enum RestoreNativeVideoRunner {
         writer.add(videoInput)
         let videoAdaptor = AVAssetWriterInputPixelBufferAdaptor(
             assetWriterInput: videoInput,
-            outputSettings: [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA]
+            sourcePixelBufferAttributes: [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA]
         )
         RestoreJournal.line("视频装配 2/5：写入器与画面输出轨道已接入")
 
