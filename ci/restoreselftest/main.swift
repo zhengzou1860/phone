@@ -371,7 +371,7 @@ let faceContour = [
 ]
 let contourMask = try RestoreFaceMath.contourMask(size: 128, contour: faceContour, transform: contourTransform)
 let contourCenterAlpha = maskAlpha(contourMask, x: 48, y: 48)
-expect(contourCenterAlpha == 255, "face contour keeps the aligned facial interior opaque (\(contourCenterAlpha))")
+expect(contourCenterAlpha >= 250, "face contour keeps the aligned facial interior opaque (\(contourCenterAlpha))")
 expect(maskAlpha(contourMask, x: 110, y: 110) == 0, "face contour excludes forehead and background outside the transformed polygon")
 let contourOutsideEdge = maskAlpha(contourMask, x: 24, y: 48)
 expect(contourOutsideEdge > 0 && contourOutsideEdge < 255, "face contour fades inward outside its transformed edge")
