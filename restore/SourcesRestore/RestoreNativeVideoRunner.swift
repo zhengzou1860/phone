@@ -8,8 +8,6 @@ import VideoToolbox
 
 @available(iOS 26.0, *)
 enum RestoreNativeVideoRunner {
-    private static let maximumInputWidth = 1440
-    private static let maximumInputHeight = 1080
     private static let scaleFactor = 2
 
     static func restore(
@@ -86,12 +84,9 @@ enum RestoreNativeVideoRunner {
             try state.checkCancellation()
             throw exportError("无法读取视频或音频轨道", error)
         }
-        let inputSize = fittedSize(
-            from: CGSize(width: geometry.width, height: geometry.height),
-            to: CGSize(width: maximumInputWidth, height: maximumInputHeight)
-        )
-        let inputWidth = max(1, Int(inputSize.width))
-        let inputHeight = max(1, Int(inputSize.height))
+        let inputSize = RestoreMath.nativeVideoInputSize(width: geometry.width, height: geometry.height)
+        let inputWidth = inputSize.width
+        let inputHeight = inputSize.height
         let outputSize = CGSize(width: outputWidth, height: outputHeight)
 
         guard VTSuperResolutionScalerConfiguration.isSupported,
@@ -652,14 +647,6 @@ enum RestoreNativeVideoRunner {
             }
             try await append(sampleBuffer, to: input, writer: writer, state: state)
         }
-    }
-
-    private static func fittedSize(from source: CGSize, to limit: CGSize) -> CGSize {
-        let scale = min(1, min(limit.width / source.width, limit.height / source.height))
-        return CGSize(
-            width: max(1, (source.width * scale).rounded(.down)),
-            height: max(1, (source.height * scale).rounded(.down))
-        )
     }
 
     private static func preferredPixelFormat(_ formats: [OSType]) -> OSType {

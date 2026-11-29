@@ -34,18 +34,20 @@ struct RestoreMath {
         Double(max(0, width) * max(0, height) * 8) / 1_048_576
     }
 
-    static func videoFaceInputSize(width: Int, height: Int) -> (width: Int, height: Int) {
+    static func nativeVideoInputSize(width: Int, height: Int) -> (width: Int, height: Int) {
         let safeWidth = max(1, width)
         let safeHeight = max(1, height)
         let scale = min(1, min(1440.0 / Double(safeWidth), 1080.0 / Double(safeHeight)))
+        let scaledWidth = Double(safeWidth) * scale
+        let scaledHeight = Double(safeHeight) * scale
         return (
-            max(1, Int((Double(safeWidth) * scale).rounded(.down))),
-            max(1, Int((Double(safeHeight) * scale).rounded(.down)))
+            max(2, Int((scaledWidth / 2).rounded()) * 2),
+            max(2, Int((scaledHeight / 2).rounded()) * 2)
         )
     }
 
     static func videoFaceRequiredMemoryBytes(sourceWidth: Int, sourceHeight: Int, outputWidth: Int, outputHeight: Int) -> UInt64 {
-        let input = videoFaceInputSize(width: sourceWidth, height: sourceHeight)
+        let input = nativeVideoInputSize(width: sourceWidth, height: sourceHeight)
         let nativeOutputWidth = input.width * 2
         let nativeOutputHeight = input.height * 2
         let reserve: UInt64 = 896 * 1024 * 1024
