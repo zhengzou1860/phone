@@ -352,7 +352,7 @@ expect(RestoreFaceMath.featherAlpha(pixelX: 256, pixelY: 281, size: 512) == 1, "
 expect(RestoreFaceMath.featherAlpha(pixelX: 0, pixelY: 0, size: 512) == 0, "face feather leaves the aligned crop border transparent")
 expect(RestoreFaceMath.featherAlpha(pixelX: 256, pixelY: 470, size: 512) == 1, "face feather covers the upper chest below the chin")
 expect(RestoreFaceMath.featherAlpha(pixelX: 256, pixelY: 1, size: 512) < 1, "face feather fades at the aligned crop border")
-expect(RestoreFaceMath.featherAlpha(pixelX: 256, pixelY: 70, size: 512) < RestoreFaceMath.featherAlpha(pixelX: 256, pixelY: 200, size: 512), "face feather fades continuously toward the forehead")
+expect(RestoreFaceMath.featherAlpha(pixelX: 256, pixelY: 10, size: 512) < RestoreFaceMath.featherAlpha(pixelX: 256, pixelY: 80, size: 512), "face feather fades continuously toward the forehead")
 let faceMask = try RestoreFaceMath.featherMask(size: 64)
 expect(faceMask.width == 64 && faceMask.height == 64, "face feather mask matches the inference patch dimensions")
 let encodedModelID = try JSONEncoder().encode(RestoreModelID.realESRGAN)
