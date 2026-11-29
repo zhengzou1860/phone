@@ -30,6 +30,15 @@ enum RestoreJournal {
         try? data.write(to: url, options: .atomic)
     }
 
+    /// AVFoundation 的参数不合规时抛的是 Objective-C 异常，Swift 的 do/catch 接不住，
+    /// 只能先把异常名和调用栈落进日志，进程随后仍会被系统终止。
+    static func installCrashHandlers() {
+        NSSetUncaughtExceptionHandler { exception in
+            let frames = exception.callStackSymbols.prefix(6).joined(separator: " ／ ")
+            line("未捕获异常：\(exception.name.rawValue) · \(exception.reason ?? "无说明") · \(frames)")
+        }
+    }
+
     static func exportSnapshot(details: String) throws -> URL {
         let formatter = ISO8601DateFormatter()
         formatter.formatOptions = [.withInternetDateTime]

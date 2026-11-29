@@ -97,7 +97,7 @@ enum RestoreNativeVideoRunner {
         let outputSize = CGSize(width: outputWidth, height: outputHeight)
         RestoreJournal.line(
             probing.plan.map {
-                "苹果视频超分试探：命中 \(probing.notes.joined(separator: "，"))；选定 \($0.inputWidth)×\($0.inputHeight)@\($0.scaleFactor)×，原生帧 \($0.inputWidth * $0.scaleFactor)×\($0.inputHeight * $0.scaleFactor)，像素格式 \(preferredPixelFormat($0.configuration.supportedPixelFormats) == kCVPixelFormatType_32BGRA ? "BGRA" : "其他")"
+                "苹果视频超分试探：命中 \(probing.notes.joined(separator: "，"))；选定 \($0.inputWidth)×\($0.inputHeight)@\($0.scaleFactor)×，原生帧 \($0.inputWidth * $0.scaleFactor)×\($0.inputHeight * $0.scaleFactor)，选用像素格式 \(pixelFormatCode(preferredPixelFormat($0.configuration.supportedPixelFormats)))（设备支持 \(describePixelFormats($0.configuration.supportedPixelFormats))）"
             }
                 ?? "苹果视频超分试探：无可用配置（\(probing.notes.joined(separator: "，"))）"
         )
@@ -129,6 +129,7 @@ enum RestoreNativeVideoRunner {
             if !completed { try? FileManager.default.removeItem(at: outputURL) }
         }
 
+        RestoreJournal.line("视频装配：原片 \(geometry.width)×\(geometry.height)，输出 \(outputWidth)×\(outputHeight) · 可用内存 \(RestoreMath.formatBytes(Int64(RestoreMath.availableMemoryBytes())))")
         let reader: AVAssetReader
         do {
             reader = try AVAssetReader(asset: asset)
@@ -145,6 +146,33 @@ enum RestoreNativeVideoRunner {
             throw RestoreError.exportFailed("无法读取 BGRA 视频帧")
         }
         reader.add(videoOutput)
+        RestoreJournal.line("视频装配 1/5：读取器与画面解码轨道已接入")
+
+        let rawFrameRate = geometry.frameDuration.value > 0
+            ? Double(geometry.frameDuration.timescale) / Double(geometry.frameDuration.value)
+            : 30
+        let frameRate = rawFrameRate.isFinite ? min(120, max(1, rawFrameRate)) : 30
+        let bitRate = estimatedBitRate(width: outputWidth, height: outputHeight, frameRate: frameRate)
+        RestoreJournal.line("视频装配：写入器规格 HEVC \(outputWidth)×\(outputHeight) · \(Int(frameRate.rounded())) 帧 · 码率 \(RestoreMath.formatBytes(Int64(bitRate / 8)))/秒")
+        let writer = try AVAssetWriter(outputURL: outputURL, fileType: .mov)
+        let videoInput = AVAssetWriterInput(
+            mediaType: .video,
+            outputSettings: [
+                AVVideoCodecKey: AVVideoCodecType.hevc,
+                AVVideoWidthKey: outputWidth,
+                AVVideoHeightKey: outputHeight,
+                AVVideoCompressionPropertiesKey: [
+                    AVVideoAverageBitRateKey: bitRate,
+                    AVVideoExpectedSourceFrameRateKey: Int(frameRate.rounded())
+                ]
+            ]
+        )
+        videoInput.transform = CGAffineTransform.identity
+        guard writer.canAdd(videoInput) else {
+            throw RestoreError.exportFailed("无法创建视频输出轨道")
+        }
+        writer.add(videoInput)
+        RestoreJournal.line("视频装配 2/5：写入器与画面输出轨道已接入")
 
         let audioOutput: AVAssetReaderTrackOutput?
         let audioInput: AVAssetWriterInput?
@@ -154,41 +182,20 @@ enum RestoreNativeVideoRunner {
                 throw RestoreError.exportFailed("无法读取原始音频")
             }
             reader.add(readerOutput)
+            let passthrough = AVAssetWriterInput(mediaType: .audio, outputSettings: nil)
+            guard writer.canAdd(passthrough) else {
+                throw RestoreError.exportFailed("无法创建原始音频输出轨道")
+            }
+            writer.add(passthrough)
             audioOutput = readerOutput
-            audioInput = AVAssetWriterInput(mediaType: .audio, outputSettings: nil)
+            audioInput = passthrough
+            RestoreJournal.line("视频装配 3/5：音频透传轨道已接入")
         } else {
             audioOutput = nil
             audioInput = nil
+            RestoreJournal.line("视频装配 3/5：原片没有音频轨道")
         }
 
-        let writer = try AVAssetWriter(outputURL: outputURL, fileType: .mov)
-        let frameRate = geometry.frameDuration.value > 0
-            ? Double(geometry.frameDuration.timescale) / Double(geometry.frameDuration.value)
-            : 30
-        let videoInput = AVAssetWriterInput(
-            mediaType: .video,
-            outputSettings: [
-                kCVPixelBufferWidthKey as String: outputWidth,
-                kCVPixelBufferHeightKey as String: outputHeight,
-                kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
-                "Codec": AVVideoCodecType.hevc,
-                AVVideoCompressionPropertiesKey: [
-                    AVVideoAverageBitRateKey: estimatedBitRate(width: outputWidth, height: outputHeight, frameRate: frameRate),
-                    AVVideoExpectedSourceFrameRateKey: frameRate
-                ]
-            ]
-        )
-        videoInput.transform = CGAffineTransform.identity
-        guard writer.canAdd(videoInput) else {
-            throw RestoreError.exportFailed("无法创建视频输出轨道")
-        }
-        writer.add(videoInput)
-        if let audioInput {
-            guard writer.canAdd(audioInput) else {
-                throw RestoreError.exportFailed("无法创建原始音频输出轨道")
-            }
-            writer.add(audioInput)
-        }
         state.install(reader: reader, writer: writer)
         await onStarted { state.cancel() }
         try state.checkCancellation()
@@ -200,10 +207,11 @@ enum RestoreNativeVideoRunner {
             reader.cancelReading()
             if !completed { writer.cancelWriting() }
         }
+        RestoreJournal.line("视频装配 4/5：启动写入")
         do {
             try writer.startWriting()
             writer.startSession(atSourceTime: .zero)
-            RestoreJournal.line("视频输出写入已启动：\(outputWidth)×\(outputHeight) HEVC")
+            RestoreJournal.line("视频装配 5/5：视频输出写入已启动")
         } catch {
             throw exportError("无法开始写入视频", error)
         }
@@ -283,6 +291,13 @@ enum RestoreNativeVideoRunner {
                 let nativeOutput: CVPixelBuffer
                 var sourceFrame: VTFrameProcessorFrame?
                 var outputFrame: VTFrameProcessorFrame?
+                if processedFrames == 0 {
+                    RestoreJournal.line(
+                        configuration == nil
+                            ? "视频帧 1：已解码，送入内置增强 \(inputWidth)×\(inputHeight)"
+                            : "视频帧 1：已解码，送入苹果超分 \(inputWidth)×\(inputHeight)·\(nativeScale)×·格式 \(pixelFormatCode(sourceFormat))"
+                    )
+                }
                 if let configuration, let processor {
                     let inputBuffer = try renderedBuffer(
                         aspectFit(normalized, in: CGSize(width: inputWidth, height: inputHeight)),
@@ -819,6 +834,21 @@ enum RestoreNativeVideoRunner {
 
     private static func preferredPixelFormat(_ formats: [OSType]) -> OSType {
         formats.contains(kCVPixelFormatType_32BGRA) ? kCVPixelFormatType_32BGRA : formats[0]
+    }
+
+    /// 苹果超分给出的像素格式不一定是 BGRA，日志里用四字符码才能看清设备到底要什么。
+    private static func pixelFormatCode(_ format: OSType) -> String {
+        var code = format
+        var littleEndianBytes = [UInt8]()
+        for _ in 0..<4 {
+            littleEndianBytes.append(UInt8(code & 0xFF))
+            code >>= 8
+        }
+        return String(bytes: littleEndianBytes.reversed(), encoding: .ascii) ?? "\(format)"
+    }
+
+    private static func describePixelFormats(_ formats: [OSType]) -> String {
+        formats.prefix(5).map(pixelFormatCode).joined(separator: "/")
     }
 
     private static func pixelBuffer(
