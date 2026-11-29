@@ -10,6 +10,7 @@ struct RestoreEditorView: View {
     @State private var settings = RestorePreset.smart.settings(scale: 2)
     @State private var showAdvanced = false
     @State private var availableBytes: Int64?
+    @State private var availableMemoryBytes: UInt64?
     @State private var isCheckingSpace = false
     @State private var spaceCheckFailed = false
 
@@ -41,6 +42,29 @@ struct RestoreEditorView: View {
     private var actualScale: Double {
         RestoreMath.actualScale(width: media.width, height: media.height, requested: settings.scale, maxLongEdge: maxEdge)
     }
+    private var showsFaceRestoration: Bool {
+        media.kind == .image
+            ? settings.mode == .superResolution || settings.mode == .systemSuperResolution
+            : settings.mode == .systemSuperResolution
+    }
+    private var videoFaceMemoryRequired: UInt64 {
+        RestoreMath.videoFaceRequiredMemoryBytes(
+            sourceWidth: media.width,
+            sourceHeight: media.height,
+            outputWidth: output.width,
+            outputHeight: output.height
+        )
+    }
+    private var processingDetail: String {
+        if media.kind == .video {
+            return settings.restoreFaces && settings.mode == .systemSuperResolution
+                ? "正在逐帧超分并实验性补全人脸，请保持 App 在前台"
+                : "视频会逐帧处理，请保持 App 在前台"
+        }
+        if settings.mode == .systemSuperResolution { return "正在调用苹果系统超分模型，请保持 App 在前台" }
+        if settings.mode.isAI { return "照片按小块和人脸模型推理，请保持 App 在前台" }
+        return "正在本机生成高清照片"
+    }
     private var canStart: Bool {
         guard !processor.isProcessing, !isCheckingSpace, !hasInsufficientSpace, !spaceCheckFailed else { return false }
         switch settings.mode {
@@ -48,7 +72,7 @@ struct RestoreEditorView: View {
             return true
         case .systemSuperResolution:
             return RestoreProcessingMode.available(.systemSuperResolution, for: media.kind)
-                && (media.kind == .video || !settings.restoreFaces || models.isInstalled(.gfpgan))
+                && (!settings.restoreFaces || models.isInstalled(.gfpgan))
         case .superResolution:
             guard media.kind == .image, let id = settings.model, models.isInstalled(id),
                   media.width <= RestoreAIMath.maximumSourceLongEdge,
@@ -68,7 +92,7 @@ struct RestoreEditorView: View {
                     if media.kind == .image && settings.mode == .superResolution { superResolutionModelSection }
                     scaleSection
                     if media.kind == .image && settings.mode.isAI { aiModelSection }
-                    if media.kind == .image && (settings.mode == .superResolution || settings.mode == .systemSuperResolution) { faceRestorationSection }
+                    if showsFaceRestoration { faceRestorationSection }
                     outputSection
                     if settings.mode == .native { advancedSection }
                     disclosure
@@ -95,7 +119,7 @@ struct RestoreEditorView: View {
                     ProcessingOverlay(
                         progress: processor.progress,
                         phase: processor.phase,
-                        detail: media.kind == .video ? "视频会逐帧处理，请保持 App 在前台" : (settings.mode == .systemSuperResolution ? "正在调用苹果系统超分模型，请保持 App 在前台" : (settings.mode.isAI ? "照片按小块和人脸模型推理，请保持 App 在前台" : "正在本机生成高清照片"))
+                        detail: processingDetail
                     ) {
                         processor.cancel()
                     }
@@ -111,7 +135,7 @@ struct RestoreEditorView: View {
             }
         }
         .tint(RestoreTheme.cyan)
-        .task(id: "\(settings.mode.rawValue)-\(settings.scale)") { await refreshAvailableSpace() }
+        .task(id: "\(settings.mode.rawValue)-\(settings.scale)-\(settings.restoreFaces)") { await refreshAvailableSpace() }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
             Task { await refreshAvailableSpace() }
         }
@@ -128,6 +152,7 @@ struct RestoreEditorView: View {
             availableBytes = nil
             spaceCheckFailed = true
         }
+        availableMemoryBytes = RestoreMath.availableMemoryBytes()
     }
 
     private var sourceSection: some View {
@@ -371,10 +396,20 @@ struct RestoreEditorView: View {
     private var faceRestorationSection: some View {
         RestoreCard {
             VStack(alignment: .leading, spacing: 10) {
+                if media.kind == .video {
+                    Label("视频人脸补全（实验）", systemImage: "exclamationmark.triangle.fill")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.orange)
+                    Text("每帧独立运行 GFPGAN，明显更慢，五官细节可能在帧间轻微闪烁；内存不足或推理失败时自动保留普通视频超分。")
+                        .font(.caption2)
+                        .foregroundStyle(RestoreTheme.secondary)
+                }
                 Toggle(isOn: $settings.restoreFaces) {
                     VStack(alignment: .leading, spacing: 3) {
-                        Label("人脸细节补全", systemImage: "face.smiling")
-                        Text("识别人脸并对齐，补全眼睛、皮肤和五官颗粒；羽化贴回，不改动背景。")
+                        Label(media.kind == .video ? "启用视频人脸补全" : "人脸细节补全", systemImage: "face.smiling")
+                        Text(media.kind == .video
+                             ? "在苹果 AI 超分后逐帧补全眼睛、皮肤和五官颗粒，仅用于苹果 AI 视频模式。"
+                             : "识别人脸并对齐，补全眼睛、皮肤和五官颗粒；羽化贴回，不改动背景。")
                             .font(.caption2)
                             .foregroundStyle(RestoreTheme.secondary)
                     }
@@ -416,6 +451,29 @@ struct RestoreEditorView: View {
                             .font(.caption2)
                             .foregroundStyle(RestoreTheme.secondary)
                     }
+                }
+                if media.kind == .video && settings.restoreFaces {
+                    let sufficient = availableMemoryBytes.map { $0 >= videoFaceMemoryRequired } ?? false
+                    HStack {
+                        Label("运行内存", systemImage: "memorychip")
+                        Spacer()
+                        Text("需 \(RestoreMath.formatBytes(Int64(videoFaceMemoryRequired)))")
+                            .font(.caption2.monospacedDigit())
+                    }
+                    HStack {
+                        if let availableMemoryBytes {
+                            Label("当前 \(RestoreMath.formatBytes(Int64(availableMemoryBytes)))", systemImage: sufficient ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                                .foregroundStyle(sufficient ? RestoreTheme.green : .orange)
+                        } else {
+                            Text("正在检查运行内存…").foregroundStyle(RestoreTheme.secondary)
+                        }
+                        Spacer()
+                    }
+                    Text(sufficient
+                         ? "预检通过。已预留模型、Vision、逐帧缓冲和安全余量；开始处理后仍会复查。"
+                         : "按当前可用内存将自动跳过人脸补全，不影响普通视频超分。可关闭其他应用后重试。")
+                        .font(.caption2)
+                        .foregroundStyle(sufficient ? RestoreTheme.secondary : .orange)
                 }
             }
             .font(.caption)
@@ -519,6 +577,9 @@ struct RestoreEditorView: View {
         case .native:
             return "原生增强使用系统降噪、色彩、锐化和边缘保留放大。它不生成新细节；视频处理速度取决于时长和分辨率。"
         case .systemSuperResolution:
+            if media.kind == .video && settings.restoreFaces {
+                return "苹果 AI 视频超分会保留前后帧关联；可选 GFPGAN 在每帧超分后独立补全人脸。实验功能更慢，可能闪烁；内存不足或模型失败时自动回退到普通视频超分。"
+            }
             return "优先使用苹果系统 AI 超分，照片按块处理并羽化拼接，视频逐帧保留前后关联；不可用时自动回退。首次使用可能需要下载系统模型。"
         case .superResolution:
             if let spec = RestoreModelCatalog.spec(for: settings.superResolutionModel) {

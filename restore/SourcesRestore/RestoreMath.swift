@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 struct RestoreMath {
     static func evenSize(width: Int, height: Int) -> (width: Int, height: Int) {
@@ -31,6 +32,56 @@ struct RestoreMath {
 
     static func estimatedMemoryMB(width: Int, height: Int) -> Double {
         Double(max(0, width) * max(0, height) * 8) / 1_048_576
+    }
+
+    static func videoFaceInputSize(width: Int, height: Int) -> (width: Int, height: Int) {
+        let safeWidth = max(1, width)
+        let safeHeight = max(1, height)
+        let scale = min(1, min(1440.0 / Double(safeWidth), 1080.0 / Double(safeHeight)))
+        return (
+            max(1, Int((Double(safeWidth) * scale).rounded(.down))),
+            max(1, Int((Double(safeHeight) * scale).rounded(.down)))
+        )
+    }
+
+    static func videoFaceRequiredMemoryBytes(sourceWidth: Int, sourceHeight: Int, outputWidth: Int, outputHeight: Int) -> UInt64 {
+        let input = videoFaceInputSize(width: sourceWidth, height: sourceHeight)
+        let nativeOutputWidth = input.width * 2
+        let nativeOutputHeight = input.height * 2
+        let reserve: UInt64 = 896 * 1024 * 1024
+        let inputBytes = alignedRGBAStride(width: input.width, height: input.height)
+        let nativeBytes = alignedRGBAStride(width: nativeOutputWidth, height: nativeOutputHeight)
+        let outputBytes = alignedRGBAStride(width: max(0, outputWidth), height: max(0, outputHeight))
+        let nativeTotal = nativeBytes > UInt64.max / 3 ? UInt64.max : nativeBytes * 3
+        let inputTotal = inputBytes > UInt64.max / 2 ? UInt64.max : inputBytes * 2
+        return reserve
+            .adding(nativeTotal, saturatingAt: UInt64.max)
+            .adding(inputTotal, saturatingAt: UInt64.max)
+            .adding(outputBytes, saturatingAt: UInt64.max)
+    }
+
+    static func videoFaceMemoryIsSufficient(availableBytes: UInt64, sourceWidth: Int, sourceHeight: Int, outputWidth: Int, outputHeight: Int) -> Bool {
+        availableBytes >= videoFaceRequiredMemoryBytes(
+            sourceWidth: sourceWidth,
+            sourceHeight: sourceHeight,
+            outputWidth: outputWidth,
+            outputHeight: outputHeight
+        )
+    }
+
+    static func availableMemoryBytes() -> UInt64 {
+        UInt64(max(0, os_proc_available_memory()))
+    }
+
+    private static func alignedRGBAStride(width: Int, height: Int) -> UInt64 {
+        guard width > 0, height > 0 else { return 0 }
+        let bytes = UInt64(width).multiplyingReportingOverflow(by: 4)
+        guard !bytes.overflow else { return UInt64.max }
+        let expanded = bytes.partialValue.addingReportingOverflow(15)
+        guard !expanded.overflow else { return UInt64.max }
+        let row = (expanded.partialValue / 16) * 16
+        let padded = row.multiplyingReportingOverflow(by: UInt64(height))
+        return padded.overflow ? UInt64.max : padded.partialValue
     }
 
     static func formatBytes(_ bytes: Int) -> String {

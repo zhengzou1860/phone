@@ -16,6 +16,7 @@ enum RestoreNativeVideoRunner {
         from url: URL,
         outputWidth: Int,
         outputHeight: Int,
+        faceModelURL: URL? = nil,
         progress: @escaping @Sendable (Double, String) async -> Void,
         onStarted: @escaping @Sendable (@escaping @Sendable () -> Void) async -> Void
     ) async throws -> URL {
@@ -26,6 +27,7 @@ enum RestoreNativeVideoRunner {
                     from: url,
                     outputWidth: outputWidth,
                     outputHeight: outputHeight,
+                    faceModelURL: faceModelURL,
                     progress: progress,
                     onStarted: onStarted,
                     state: state
@@ -47,6 +49,7 @@ enum RestoreNativeVideoRunner {
         from url: URL,
         outputWidth: Int,
         outputHeight: Int,
+        faceModelURL: URL?,
         progress: @escaping @Sendable (Double, String) async -> Void,
         onStarted: @escaping @Sendable (@escaping @Sendable () -> Void) async -> Void,
         state: CancellationState
@@ -208,7 +211,31 @@ enum RestoreNativeVideoRunner {
         RestoreJournal.line(
             "系统 AI 视频超分：原片 \(geometry.width)×\(geometry.height)，原生输入 \(inputWidth)×\(inputHeight)，输出 \(outputWidth)×\(outputHeight)，音频 \(audioOutput == nil ? "无" : "透传")"
         )
-        await progress(0.08, "苹果 AI 视频超分已启动")
+        var facePipeline: (session: RestoreFaceRestorationRunner.Session, spec: RestoreModelSpec)?
+        if let faceModelURL, let faceSpec = RestoreModelCatalog.spec(for: .gfpgan) {
+            let requiredMemory = RestoreMath.videoFaceRequiredMemoryBytes(
+                sourceWidth: geometry.width,
+                sourceHeight: geometry.height,
+                outputWidth: outputWidth,
+                outputHeight: outputHeight
+            )
+            let availableMemory = RestoreMath.availableMemoryBytes()
+            RestoreJournal.line("视频人脸补全内存预检：需要 \(RestoreMath.formatBytes(Int64(requiredMemory)))，可用 \(RestoreMath.formatBytes(Int64(availableMemory)))")
+            if availableMemory >= requiredMemory {
+                let session = RestoreFaceRestorationRunner.Session(modelURL: faceModelURL, spec: faceSpec)
+                do {
+                    try await session.prepare(detailedLogging: false)
+                    facePipeline = (session, faceSpec)
+                    RestoreJournal.line("视频人脸补全：GFPGAN 已加载，每帧独立检测；融合强度 1.00")
+                } catch {
+                    try state.checkCancellation()
+                    RestoreJournal.line("视频人脸补全模型不可用，继续普通视频超分：\(RestoreInferenceCore.diagnostic(for: error))")
+                }
+            } else {
+                RestoreJournal.line("视频人脸补全内存不足，继续普通视频超分")
+            }
+        }
+        await progress(0.08, facePipeline == nil ? "苹果 AI 视频超分已启动" : "苹果 AI 视频超分与人脸补全已启动")
 
         let context = CIContext(options: [.cacheIntermediates: false])
         let estimatedFrameCount = max(0, geometry.duration) * frameRate
@@ -220,6 +247,7 @@ enum RestoreNativeVideoRunner {
         var previousOutputFrame: VTFrameProcessorFrame?
         var pendingAudio: CMSampleBuffer?
         var processedFrames = 0
+        var faceRestoredFrames = 0
 
         while reader.status == .reading {
             try state.checkCancellation()
@@ -245,8 +273,31 @@ enum RestoreNativeVideoRunner {
                     destinationFormat: destinationFormat,
                     state: state
                 )
+                var faceRestoredImage: CGImage?
+                if let activeFacePipeline = facePipeline {
+                    do {
+                        let nativeImage = try image(from: result.output)
+                        let canvas = try RestorePixelCanvas(width: nativeImage.width, height: nativeImage.height, source: nativeImage)
+                        let restoredFaces = try await RestoreFaceRestorationRunner.restore(
+                            canvas: canvas,
+                            source: nativeImage,
+                            session: activeFacePipeline.session,
+                            spec: activeFacePipeline.spec,
+                            detailedLogging: false
+                        )
+                        if restoredFaces > 0 {
+                            faceRestoredImage = try canvas.makeImage()
+                            faceRestoredFrames += 1
+                        }
+                    } catch {
+                        try state.checkCancellation()
+                        facePipeline = nil
+                        RestoreJournal.line("视频人脸补全在第 \(processedFrames + 1) 帧失败，后续保留苹果超分结果：\(RestoreInferenceCore.diagnostic(for: error))")
+                    }
+                }
                 let writerSample = try writerSampleBuffer(
                     from: result.output,
+                    faceRestoredImage: faceRestoredImage,
                     source: sampleBuffer,
                     outputSize: outputSize,
                     context: context
@@ -264,7 +315,8 @@ enum RestoreNativeVideoRunner {
                 previousOutputFrame = result.outputFrame
                 processedFrames += 1
                 let value = min(0.98, 0.08 + Double(processedFrames) / Double(estimatedFrames) * 0.90)
-                await progress(value, "苹果 AI 超分 \(processedFrames)/\(estimatedFrames) 帧")
+                let detail = faceRestoredFrames > 0 ? "苹果 AI 超分 · 人脸补全 \(processedFrames)/\(estimatedFrames) 帧" : "苹果 AI 超分 \(processedFrames)/\(estimatedFrames) 帧"
+                await progress(value, detail)
             } else {
                 try await appendAudio(
                     through: nil,
@@ -302,6 +354,10 @@ enum RestoreNativeVideoRunner {
         guard processedFrames > 0 else {
             throw RestoreError.exportFailed("没有解码到可处理的视频帧")
         }
+        if faceRestoredFrames > 0 {
+            RestoreJournal.line("视频人脸补全：完成 \(faceRestoredFrames)/\(processedFrames) 帧；光流始终使用未经人脸修改的超分输出")
+        }
+        facePipeline = nil
         videoInput.markAsFinished()
         audioInput?.markAsFinished()
         await writer.finishWriting()
@@ -436,8 +492,18 @@ enum RestoreNativeVideoRunner {
         return input
     }
 
+    private static func image(from buffer: CVPixelBuffer) throws -> CGImage {
+        var image: CGImage?
+        let status = VTCreateCGImageFromCVPixelBuffer(buffer, options: nil, imageOut: &image)
+        guard status == noErr, let image else {
+            throw RestoreError.inferenceFailed("无法读取人脸补全输入帧（VideoToolbox \(status)）")
+        }
+        return image
+    }
+
     private static func writerSampleBuffer(
         from nativeOutput: CVPixelBuffer,
+        faceRestoredImage: CGImage?,
         source: CMSampleBuffer,
         outputSize: CGSize,
         context: CIContext
@@ -449,17 +515,26 @@ enum RestoreNativeVideoRunner {
             attributes: nil,
             forExport: true
         )
-        let status = CVPixelBufferLockBaseAddress(nativeOutput, .readOnly)
-        guard status == noErr else {
-            throw RestoreError.inferenceFailed("无法读取超分结果（\(status)）")
+        if let faceRestoredImage {
+            try render(
+                aspectFit(CIImage(cgImage: faceRestoredImage), in: outputSize),
+                to: output,
+                context: context,
+                forExport: true
+            )
+        } else {
+            let status = CVPixelBufferLockBaseAddress(nativeOutput, .readOnly)
+            guard status == noErr else {
+                throw RestoreError.inferenceFailed("无法读取超分结果（\(status)）")
+            }
+            defer { CVPixelBufferUnlockBaseAddress(nativeOutput, .readOnly) }
+            try render(
+                aspectFit(CIImage(cvPixelBuffer: nativeOutput), in: outputSize),
+                to: output,
+                context: context,
+                forExport: true
+            )
         }
-        defer { CVPixelBufferUnlockBaseAddress(nativeOutput, .readOnly) }
-        try render(
-            aspectFit(CIImage(cvPixelBuffer: nativeOutput), in: outputSize),
-            to: output,
-            context: context,
-            forExport: true
-        )
         var formatDescription: CMFormatDescription?
         let formatStatus = CMVideoFormatDescriptionCreateForImageBuffer(
             allocator: kCFAllocatorDefault,

@@ -186,6 +186,7 @@ enum RestoreEngine {
     static func restoreVideo(
         from url: URL,
         settings: RestorationSettings,
+        faceModelURL: URL? = nil,
         maxLongEdge: Int = 3840,
         progress: @escaping @Sendable (Double, String) async -> Void,
         sessionHandler: @escaping @Sendable (AVAssetExportSession) async -> Void,
@@ -210,6 +211,7 @@ enum RestoreEngine {
                         from: url,
                         outputWidth: target.width,
                         outputHeight: target.height,
+                        faceModelURL: settings.restoreFaces ? faceModelURL : nil,
                         progress: progress,
                         onStarted: cancelHandler
                     )

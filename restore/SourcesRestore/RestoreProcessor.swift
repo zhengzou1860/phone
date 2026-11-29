@@ -66,6 +66,27 @@ final class RestoreProcessor: ObservableObject {
                settings.restoreFaces {
                 faceModelURL = try models.beginProcessing(.gfpgan)
             }
+            if media.kind == .video,
+               settings.mode == .systemSuperResolution,
+               settings.restoreFaces {
+                let requiredMemory = RestoreMath.videoFaceRequiredMemoryBytes(
+                    sourceWidth: media.width,
+                    sourceHeight: media.height,
+                    outputWidth: output.width,
+                    outputHeight: output.height
+                )
+                let availableMemory = RestoreMath.availableMemoryBytes()
+                RestoreJournal.line("视频人脸补全预检：需要 \(RestoreMath.formatBytes(Int64(requiredMemory)))，可用 \(RestoreMath.formatBytes(Int64(availableMemory)))")
+                if availableMemory >= requiredMemory {
+                    do {
+                        faceModelURL = try models.beginProcessing(.gfpgan)
+                    } catch {
+                        RestoreJournal.line("视频人脸补全模型不可用，继续普通视频超分：\(RestoreInferenceCore.diagnostic(for: error))")
+                    }
+                } else {
+                    RestoreJournal.line("视频人脸补全内存不足，继续普通视频超分")
+                }
+            }
             RestoreJournal.line("处理预检通过：预计需要 \(RestoreMath.formatBytes(Int(required))) 可用空间，当前 \(RestoreMath.formatBytes(Int(available)))")
         } catch {
             if settings.mode.isAI || (settings.mode.usesCoreMLFallback && media.kind == .image),
@@ -118,6 +139,7 @@ final class RestoreProcessor: ObservableObject {
                     temporaryOutput = try await RestoreEngine.restoreVideo(
                         from: media.url,
                         settings: settings,
+                        faceModelURL: faceModelURL,
                         progress: { [weak self] value, text in
                             await MainActor.run {
                                 self?.progress = value

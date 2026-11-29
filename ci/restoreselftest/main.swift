@@ -109,6 +109,13 @@ expect(abs(actual - 4096.0 / 4032.0) < 0.00001, "actual scale reflects memory ca
 
 let memory = RestoreMath.estimatedMemoryMB(width: 4096, height: 3072)
 expect(abs(memory - 96) < 0.001, "working memory estimate is deterministic")
+let videoFaceInput = RestoreMath.videoFaceInputSize(width: 3840, height: 2160)
+expect(videoFaceInput.width == 1440 && videoFaceInput.height == 810, "video GFPGAN uses the same bounded native input as video super-resolution")
+let videoFaceMemory = RestoreMath.videoFaceRequiredMemoryBytes(sourceWidth: 3840, sourceHeight: 2160, outputWidth: 3840, outputHeight: 2160)
+expect(videoFaceMemory == 1_038_020_096, "video GFPGAN memory reserve includes model, frame buffers, and safety margin (\(videoFaceMemory) bytes)")
+expect(RestoreMath.videoFaceMemoryIsSufficient(availableBytes: videoFaceMemory, sourceWidth: 3840, sourceHeight: 2160, outputWidth: 3840, outputHeight: 2160), "video GFPGAN accepts the exact memory reserve boundary")
+expect(!RestoreMath.videoFaceMemoryIsSufficient(availableBytes: videoFaceMemory - 1, sourceWidth: 3840, sourceHeight: 2160, outputWidth: 3840, outputHeight: 2160), "video GFPGAN rejects one byte below the memory reserve")
+expect(RestoreMath.videoFaceRequiredMemoryBytes(sourceWidth: 1, sourceHeight: 1, outputWidth: Int.max, outputHeight: Int.max) == UInt64.max, "video GFPGAN memory estimate saturates instead of overflowing")
 
 func expectPreflightError(_ body: () throws -> Void, _ message: String) {
     do {
