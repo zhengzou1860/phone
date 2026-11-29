@@ -104,13 +104,13 @@ enum RestoreNativeVideoRunner {
         guard probing.plan != nil || faceModelURL != nil else {
             throw RestoreError.inferenceFailed("当前设备不支持苹果视频超分：\(probing.notes.joined(separator: "，"))")
         }
-        let configuration = probing.plan?.configuration
-        let rotatesInputForProcessing = configuration != nil && geometry.height > geometry.width
+        var configuration = probing.plan?.configuration
+        var rotatesInputForProcessing = configuration != nil && geometry.height > geometry.width
         let inputSize = probing.plan.map { (width: $0.inputWidth, height: $0.inputHeight) }
             ?? RestoreMath.evenSize(width: geometry.width, height: geometry.height)
-        let inputWidth = inputSize.width
-        let inputHeight = inputSize.height
-        let nativeScale = max(1, probing.plan?.scaleFactor ?? 1)
+        var inputWidth = inputSize.width
+        var inputHeight = inputSize.height
+        var nativeScale = max(1, probing.plan?.scaleFactor ?? 1)
         let sourceFormat = configuration.map { preferredPixelFormat($0.supportedPixelFormats) }
             ?? kCVPixelFormatType_32BGRA
         let destinationFormat = sourceFormat
@@ -204,7 +204,7 @@ enum RestoreNativeVideoRunner {
         await onStarted { state.cancel() }
         try state.checkCancellation()
 
-        let processor: VTFrameProcessor? = configuration == nil ? nil : VTFrameProcessor()
+        var processor: VTFrameProcessor? = configuration == nil ? nil : VTFrameProcessor()
         var sessionStarted = false
         defer {
             if sessionStarted { processor?.endSession() }
@@ -281,18 +281,20 @@ enum RestoreNativeVideoRunner {
         var processedFrames = 0
         var faceRestoredFrames = 0
         var loggedFrameMilestone = false
+        var lastFrameAt = Date()
 
         while reader.status == .reading {
             try state.checkCancellation()
             if let sampleBuffer = videoOutput.copyNextSampleBuffer() {
+                let frameStart = Date()
                 let presentationTimeStamp = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
-                let normalized = try normalizedImage(
+                var workingImage = try normalizedImage(
                     from: sampleBuffer,
                     geometry: geometry,
                     preferredTransform: preferredTransform,
                     rotatesInputForProcessing: rotatesInputForProcessing
                 )
-                let nativeOutput: CVPixelBuffer
+                var nativeOutput: CVPixelBuffer
                 var sourceFrame: VTFrameProcessorFrame?
                 var outputFrame: VTFrameProcessorFrame?
                 if processedFrames == 0 {
@@ -302,18 +304,19 @@ enum RestoreNativeVideoRunner {
                             : "视频帧 1：已解码，送入苹果超分 \(inputWidth)×\(inputHeight)·\(nativeScale)×·格式 \(pixelFormatCode(sourceFormat))"
                     )
                 }
-                if let configuration, let processor {
+                var usedNative = false
+                if let nativeConfig = configuration, let nativeProcessor = processor {
                     let inputBuffer = try renderedBuffer(
-                        aspectFit(normalized, in: CGSize(width: inputWidth, height: inputHeight)),
+                        aspectFit(workingImage, in: CGSize(width: inputWidth, height: inputHeight)),
                         width: inputWidth,
                         height: inputHeight,
                         format: sourceFormat,
-                        attributes: configuration.sourcePixelBufferAttributes,
+                        attributes: nativeConfig.sourcePixelBufferAttributes,
                         context: context
                     )
                     let result = try await process(
-                        processor: processor,
-                        configuration: configuration,
+                        processor: nativeProcessor,
+                        configuration: nativeConfig,
                         scaleFactor: nativeScale,
                         input: inputBuffer,
                         presentationTimeStamp: presentationTimeStamp,
@@ -325,22 +328,58 @@ enum RestoreNativeVideoRunner {
                     nativeOutput = result.output
                     sourceFrame = result.sourceFrame
                     outputFrame = result.outputFrame
+                    usedNative = true
                 } else {
-                    let enhanced = RestoreEngine.enhance(
-                        aspectFit(normalized, in: CGSize(width: inputWidth, height: inputHeight)),
-                        denoise: denoise,
-                        sharpen: sharpen,
-                        color: color
-                    )
-                    nativeOutput = try renderedBuffer(
-                        enhanced,
+                    nativeOutput = try enhancedBuffer(
+                        aspectFit(workingImage, in: CGSize(width: inputWidth, height: inputHeight)),
                         width: inputWidth,
                         height: inputHeight,
-                        format: kCVPixelFormatType_32BGRA,
-                        attributes: nil,
+                        denoise: denoise,
+                        sharpen: sharpen,
+                        color: color,
                         context: context
                     )
                 }
+                // 有些机型的苹果超分只收半浮点缓冲，CoreImage 渲不进去，输出的就是一帧纯黑。
+                // 首帧量一次亮度，黑了就当场关掉超分，这一帧重走内置增强，后面的帧不再碰它。
+                if usedNative, processedFrames == 0 {
+                    let nativeInputSize = CGSize(width: inputWidth, height: inputHeight)
+                    let nativeOutputSize = CGSize(
+                        width: CVPixelBufferGetWidth(nativeOutput),
+                        height: CVPixelBufferGetHeight(nativeOutput)
+                    )
+                    let inputLuma = try meanLuma(of: aspectFit(workingImage, in: nativeInputSize), size: nativeInputSize, context: context)
+                    let outputLuma = try meanLuma(of: CIImage(cvPixelBuffer: nativeOutput), size: nativeOutputSize, context: context)
+                    RestoreJournal.line("苹果超分首帧亮度：喂进去 \(lumaText(inputLuma))，超分出来 \(lumaText(outputLuma))")
+                    if outputLuma >= 0, outputLuma < 2, inputLuma > 4 {
+                        RestoreJournal.line("苹果超分输出为黑帧，本次改用内置增强逐帧处理")
+                        if sessionStarted { processor?.endSession() }
+                        sessionStarted = false
+                        configuration = nil
+                        processor = nil
+                        rotatesInputForProcessing = false
+                        let even = RestoreMath.evenSize(width: geometry.width, height: geometry.height)
+                        inputWidth = even.width
+                        inputHeight = even.height
+                        nativeScale = 1
+                        workingImage = try normalizedImage(
+                            from: sampleBuffer,
+                            geometry: geometry,
+                            preferredTransform: preferredTransform,
+                            rotatesInputForProcessing: false
+                        )
+                        nativeOutput = try enhancedBuffer(
+                            aspectFit(workingImage, in: CGSize(width: inputWidth, height: inputHeight)),
+                            width: inputWidth,
+                            height: inputHeight,
+                            denoise: denoise,
+                            sharpen: sharpen,
+                            color: color,
+                            context: context
+                        )
+                    }
+                }
+                let renderDone = Date()
                 var faceRestoredImage: CGImage?
                 if !loggedFrameMilestone || processedFrames % 30 == 0 {
                     loggedFrameMilestone = true
@@ -376,6 +415,7 @@ enum RestoreNativeVideoRunner {
                         RestoreJournal.line("视频人脸补全在第 \(processedFrames + 1) 帧失败，后续保留超分结果：\(RestoreInferenceCore.diagnostic(for: error))")
                     }
                 }
+                let faceDone = Date()
                 let writerBuffer = try exportPixelBuffer(
                     from: nativeOutput,
                     faceRestoredImage: faceRestoredImage,
@@ -399,6 +439,15 @@ enum RestoreNativeVideoRunner {
                     state: state,
                     pending: &pendingAudio
                 )
+                let writeDone = Date()
+                lastFrameAt = writeDone
+                // 卡住时最缺的就是「慢在哪一段」，超过 5 秒的帧把三段耗时写进日志。
+                if writeDone.timeIntervalSince(frameStart) > 5 {
+                    RestoreJournal.line(
+                        "视频帧 \(processedFrames + 1) 偏慢：处理 \(seconds(renderDone, frameStart)) 秒，"
+                            + "人脸补全 \(seconds(faceDone, renderDone)) 秒，写入 \(seconds(writeDone, faceDone)) 秒"
+                    )
+                }
                 previousFrame = sourceFrame
                 previousOutputFrame = outputFrame
                 processedFrames += 1
@@ -425,6 +474,11 @@ enum RestoreNativeVideoRunner {
                 case .cancelled:
                     throw CancellationError()
                 default:
+                    if Date().timeIntervalSince(lastFrameAt) > 60 {
+                        throw RestoreError.exportFailed(
+                            "解码器连续 60 秒没有给出新帧（已处理 \(processedFrames)/\(estimatedFrames) 帧，读取状态 \(reader.status.rawValue)）"
+                        )
+                    }
                     try await Task.sleep(nanoseconds: 5_000_000)
                 }
             }
@@ -514,6 +568,12 @@ enum RestoreNativeVideoRunner {
             }
             guard !configuration.supportedPixelFormats.isEmpty else {
                 notes.append("\(key)@\(scaleFactor)× 无可用像素格式")
+                continue
+            }
+            // 解码出来的是 BGRA 帧；只接受半浮点之类的设备（如 iPhone 11 的 RGhA）
+            // CoreImage 渲不进去，喂给超分的等于黑帧，不如直接走内置增强。
+            guard configuration.supportedPixelFormats.contains(kCVPixelFormatType_32BGRA) else {
+                notes.append("\(key)@\(scaleFactor)× 只接受 \(describePixelFormats(configuration.supportedPixelFormats))，喂不进 BGRA 帧")
                 continue
             }
             // 模型没在机上时 downloadConfigurationModel() 会把 App 直接带走，这里先绕开。
@@ -608,10 +668,13 @@ enum RestoreNativeVideoRunner {
         }
         do {
             try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                let once = SingleResume(continuation)
                 processor.process(parameters: parameters, completionHandler: { _, error in
-                    if let error { continuation.resume(throwing: error) }
-                    else { continuation.resume() }
+                    if let error { once.fail(error) } else { once.succeed() }
                 })
+                DispatchQueue.global().asyncAfter(deadline: .now() + 90) {
+                    once.fail(RestoreError.inferenceFailed("苹果视频超分单帧 90 秒没有回传结果"))
+                }
             }
         } catch {
             try state.checkCancellation()
@@ -664,6 +727,65 @@ enum RestoreNativeVideoRunner {
         )
         try render(image, to: buffer, context: context, forExport: false)
         return buffer
+    }
+
+    private static func enhancedBuffer(
+        _ image: CIImage,
+        width: Int,
+        height: Int,
+        denoise: Double,
+        sharpen: Double,
+        color: Double,
+        context: CIContext
+    ) throws -> CVPixelBuffer {
+        try renderedBuffer(
+            RestoreEngine.enhance(image, denoise: denoise, sharpen: sharpen, color: color),
+            width: width,
+            height: height,
+            format: kCVPixelFormatType_32BGRA,
+            attributes: nil,
+            context: context
+        )
+    }
+
+    /// 把画面缩到 32×32 量平均亮度。CoreImage 对不认识的像素格式是「渲染成功但其实没写」，
+    /// 只有把像素读回来才看得出喂进去/吐出来的是不是全黑。返回 -1 表示读不回来。
+    private static func meanLuma(of image: CIImage, size: CGSize, context: CIContext) throws -> Double {
+        let side = 32
+        guard size.width > 0, size.height > 0 else { return -1 }
+        let scaled = aspectFit(image, in: size).transformed(by: CGAffineTransform(
+            scaleX: CGFloat(side) / size.width,
+            y: CGFloat(side) / size.height
+        ))
+        let probe = try pixelBuffer(
+            width: side,
+            height: side,
+            format: kCVPixelFormatType_32BGRA,
+            attributes: nil,
+            forExport: false
+        )
+        try render(scaled, to: probe, context: context, forExport: false)
+        let status = CVPixelBufferLockBaseAddress(probe, .readOnly)
+        guard status == noErr, let base = CVPixelBufferGetBaseAddress(probe) else { return -1 }
+        defer { CVPixelBufferUnlockBaseAddress(probe, .readOnly) }
+        let bytesPerRow = CVPixelBufferGetBytesPerRow(probe)
+        let pixels = base.assumingMemoryBound(to: UInt8.self)
+        var total = 0.0
+        for y in 0..<side {
+            for x in 0..<side {
+                let offset = y * bytesPerRow + x * 4
+                total += 0.114 * Double(pixels[offset]) + 0.587 * Double(pixels[offset + 1]) + 0.299 * Double(pixels[offset + 2])
+            }
+        }
+        return total / Double(side * side)
+    }
+
+    private static func lumaText(_ value: Double) -> String {
+        value < 0 ? "读不到" : String(format: "%.1f/255", value)
+    }
+
+    private static func seconds(_ end: Date, _ start: Date) -> String {
+        String(format: "%.1f", max(0, end.timeIntervalSince(start)))
     }
 
     private static func image(
@@ -735,17 +857,32 @@ enum RestoreNativeVideoRunner {
         writer: AVAssetWriter,
         state: CancellationState
     ) async throws {
-        while !input.isReadyForMoreMediaData {
-            try state.checkCancellation()
-            guard writer.status == .writing else {
-                throw exportError("视频输出轨道不可用", writer.error)
-            }
-            try await Task.sleep(nanoseconds: 5_000_000)
-        }
+        try await waitUntilReady(input: input, writer: writer, state: state, track: "画面")
         try state.checkCancellation()
         guard adaptor.append(buffer, withPresentationTime: presentationTimeStamp) else {
             let detail = writer.error.map { RestoreInferenceCore.diagnostic(for: $0) } ?? "写入器未给出错误"
             throw RestoreError.exportFailed("无法追加媒体样本：\(detail)")
+        }
+    }
+
+    /// 写入器一旦不再收货，无限等下去只会让进度条僵在那里没有任何说明。
+    private static func waitUntilReady(
+        input: AVAssetWriterInput,
+        writer: AVAssetWriter,
+        state: CancellationState,
+        track: String
+    ) async throws {
+        let deadline = Date().addingTimeInterval(30)
+        while !input.isReadyForMoreMediaData {
+            try state.checkCancellation()
+            guard writer.status == .writing else {
+                throw exportError("\(track)输出轨道不可用", writer.error)
+            }
+            guard Date() < deadline else {
+                let detail = writer.error.map { RestoreInferenceCore.diagnostic(for: $0) } ?? "写入器未给出错误"
+                throw RestoreError.exportFailed("\(track)输出轨道连续 30 秒不收货：\(detail)")
+            }
+            try await Task.sleep(nanoseconds: 5_000_000)
         }
     }
 
@@ -797,13 +934,7 @@ enum RestoreNativeVideoRunner {
         writer: AVAssetWriter,
         state: CancellationState
     ) async throws {
-        while !input.isReadyForMoreMediaData {
-            try state.checkCancellation()
-            guard writer.status == .writing else {
-                throw exportError("视频输出轨道不可用", writer.error)
-            }
-            try await Task.sleep(nanoseconds: 5_000_000)
-        }
+        try await waitUntilReady(input: input, writer: writer, state: state, track: "音频")
         try state.checkCancellation()
         guard input.append(sampleBuffer) else {
             throw exportError("无法追加媒体样本", writer.error)
@@ -893,6 +1024,33 @@ enum RestoreNativeVideoRunner {
 
     private static func inferenceError(_ message: String, _ error: Error) -> RestoreError {
         RestoreError.inferenceFailed("\(message)：\(error.localizedDescription)")
+    }
+
+    /// VT 的完成回调不一定回来（build 34 跑到三十几帧就再没有输出），
+    /// 只能兑现一次的续体容器让超时和真结果互不覆盖。
+    private final class SingleResume: @unchecked Sendable {
+        private let lock = NSLock()
+        private var continuation: CheckedContinuation<Void, Error>?
+
+        init(_ continuation: CheckedContinuation<Void, Error>) {
+            self.continuation = continuation
+        }
+
+        func succeed() {
+            claim()?.resume()
+        }
+
+        func fail(_ error: Error) {
+            claim()?.resume(throwing: error)
+        }
+
+        private func claim() -> CheckedContinuation<Void, Error>? {
+            lock.lock()
+            defer { lock.unlock() }
+            let value = continuation
+            continuation = nil
+            return value
+        }
     }
 
     private final class CancellationState: @unchecked Sendable {
