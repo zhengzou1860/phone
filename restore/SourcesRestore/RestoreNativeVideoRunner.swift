@@ -84,9 +84,10 @@ enum RestoreNativeVideoRunner {
             try state.checkCancellation()
             throw exportError("无法读取视频或音频轨道", error)
         }
-        let inputSize = RestoreMath.nativeVideoInputSize(width: geometry.width, height: geometry.height)
+        let inputSize = RestoreMath.nativeVideoProcessingSize(width: geometry.width, height: geometry.height)
         let inputWidth = inputSize.width
         let inputHeight = inputSize.height
+        let rotatesInputForProcessing = geometry.height > geometry.width
         let outputSize = CGSize(width: outputWidth, height: outputHeight)
 
         guard VTSuperResolutionScalerConfiguration.isSupported,
@@ -204,7 +205,7 @@ enum RestoreNativeVideoRunner {
             throw exportError("无法开始读取视频", reader.error)
         }
         RestoreJournal.line(
-            "系统 AI 视频超分：原片 \(geometry.width)×\(geometry.height)，原生输入 \(inputWidth)×\(inputHeight)，输出 \(outputWidth)×\(outputHeight)，音频 \(audioOutput == nil ? "无" : "透传")"
+            "系统 AI 视频超分：原片 \(geometry.width)×\(geometry.height)，原生输入 \(inputWidth)×\(inputHeight)\(rotatesInputForProcessing ? "（旋转处理）" : "")，输出 \(outputWidth)×\(outputHeight)，音频 \(audioOutput == nil ? "无" : "透传")"
         )
         var facePipeline: (session: RestoreFaceRestorationRunner.Session, spec: RestoreModelSpec)?
         if let faceModelURL, let faceSpec = RestoreModelCatalog.spec(for: .gfpgan) {
@@ -254,6 +255,7 @@ enum RestoreNativeVideoRunner {
                     height: inputHeight,
                     geometry: geometry,
                     preferredTransform: preferredTransform,
+                    rotatesInputForProcessing: rotatesInputForProcessing,
                     format: sourceFormat,
                     attributes: configuration.sourcePixelBufferAttributes,
                     context: context
@@ -271,7 +273,11 @@ enum RestoreNativeVideoRunner {
                 var faceRestoredImage: CGImage?
                 if let activeFacePipeline = facePipeline {
                     do {
-                        let nativeImage = try image(from: result.output)
+                        let nativeImage = try image(
+                            from: result.output,
+                            rotatesInputForProcessing: rotatesInputForProcessing,
+                            context: context
+                        )
                         let canvas = try RestorePixelCanvas(width: nativeImage.width, height: nativeImage.height, source: nativeImage)
                         let restoredFaces = try await RestoreFaceRestorationRunner.restore(
                             canvas: canvas,
@@ -293,6 +299,7 @@ enum RestoreNativeVideoRunner {
                 let writerSample = try writerSampleBuffer(
                     from: result.output,
                     faceRestoredImage: faceRestoredImage,
+                    rotatesInputForProcessing: rotatesInputForProcessing,
                     source: sampleBuffer,
                     outputSize: outputSize,
                     context: context
@@ -464,6 +471,7 @@ enum RestoreNativeVideoRunner {
         height: Int,
         geometry: VideoGeometry,
         preferredTransform: CGAffineTransform,
+        rotatesInputForProcessing: Bool,
         format: OSType,
         attributes: [String: any Sendable],
         context: CIContext
@@ -478,27 +486,40 @@ enum RestoreNativeVideoRunner {
         defer { CVPixelBufferUnlockBaseAddress(decoded, .readOnly) }
         let source = CIImage(cvPixelBuffer: decoded)
         let transformed = source.transformed(by: preferredTransform)
-        let normalized = transformed.transformed(by: CGAffineTransform(
+        var normalized = transformed.transformed(by: CGAffineTransform(
             translationX: -transformed.extent.minX,
             y: -transformed.extent.minY
         )).cropped(to: CGRect(x: 0, y: 0, width: geometry.width, height: geometry.height))
+        if rotatesInputForProcessing {
+            normalized = normalized.oriented(.right)
+        }
         let input = try pixelBuffer(width: width, height: height, format: format, attributes: attributes, forExport: false)
         try render(aspectFit(normalized, in: CGSize(width: width, height: height)), to: input, context: context, forExport: false)
         return input
     }
 
-    private static func image(from buffer: CVPixelBuffer) throws -> CGImage {
+    private static func image(
+        from buffer: CVPixelBuffer,
+        rotatesInputForProcessing: Bool,
+        context: CIContext
+    ) throws -> CGImage {
         var image: CGImage?
         let status = VTCreateCGImageFromCVPixelBuffer(buffer, options: nil, imageOut: &image)
         guard status == noErr, let image else {
             throw RestoreError.inferenceFailed("无法读取人脸补全输入帧（VideoToolbox \(status)）")
         }
-        return image
+        guard rotatesInputForProcessing else { return image }
+        let rotated = CIImage(cgImage: image).oriented(.left)
+        guard let portrait = context.createCGImage(rotated, from: rotated.extent) else {
+            throw RestoreError.inferenceFailed("无法将超分结果转回竖屏")
+        }
+        return portrait
     }
 
     private static func writerSampleBuffer(
         from nativeOutput: CVPixelBuffer,
         faceRestoredImage: CGImage?,
+        rotatesInputForProcessing: Bool,
         source: CMSampleBuffer,
         outputSize: CGSize,
         context: CIContext
@@ -523,8 +544,12 @@ enum RestoreNativeVideoRunner {
                 throw RestoreError.inferenceFailed("无法读取超分结果（\(status)）")
             }
             defer { CVPixelBufferUnlockBaseAddress(nativeOutput, .readOnly) }
+            var nativeImage = CIImage(cvPixelBuffer: nativeOutput)
+            if rotatesInputForProcessing {
+                nativeImage = nativeImage.oriented(.left)
+            }
             try render(
-                aspectFit(CIImage(cvPixelBuffer: nativeOutput), in: outputSize),
+                aspectFit(nativeImage, in: outputSize),
                 to: output,
                 context: context,
                 forExport: true
