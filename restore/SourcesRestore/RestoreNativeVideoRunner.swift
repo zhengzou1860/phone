@@ -95,6 +95,12 @@ enum RestoreNativeVideoRunner {
         }
         let probing = makePlan(sourceWidth: geometry.width, sourceHeight: geometry.height)
         let outputSize = CGSize(width: outputWidth, height: outputHeight)
+        RestoreJournal.line(
+            probing.plan.map {
+                "苹果视频超分试探：命中 \(probing.notes.joined(separator: "，"))；选定 \($0.inputWidth)×\($0.inputHeight)@\($0.scaleFactor)×，原生帧 \($0.inputWidth * $0.scaleFactor)×\($0.inputHeight * $0.scaleFactor)，像素格式 \(preferredPixelFormat($0.configuration.supportedPixelFormats) == kCVPixelFormatType_32BGRA ? "BGRA" : "其他")"
+            }
+                ?? "苹果视频超分试探：无可用配置（\(probing.notes.joined(separator: "，"))）"
+        )
         guard probing.plan != nil || faceModelURL != nil else {
             throw RestoreError.inferenceFailed("当前设备不支持苹果视频超分：\(probing.notes.joined(separator: "，"))")
         }
@@ -109,6 +115,7 @@ enum RestoreNativeVideoRunner {
             ?? kCVPixelFormatType_32BGRA
         let destinationFormat = sourceFormat
         if let configuration {
+            RestoreJournal.line("苹果视频超分：模型已就绪，准备启动会话（可用内存 \(RestoreMath.formatBytes(Int64(RestoreMath.availableMemoryBytes())))）")
             try await prepare(configuration, progress: progress)
             try state.checkCancellation()
         }
@@ -196,6 +203,7 @@ enum RestoreNativeVideoRunner {
         do {
             try writer.startWriting()
             writer.startSession(atSourceTime: .zero)
+            RestoreJournal.line("视频输出写入已启动：\(outputWidth)×\(outputHeight) HEVC")
         } catch {
             throw exportError("无法开始写入视频", error)
         }
@@ -203,6 +211,7 @@ enum RestoreNativeVideoRunner {
             do {
                 try processor.startSession(configuration: configuration)
                 sessionStarted = true
+                RestoreJournal.line("苹果视频超分会话已启动（可用内存 \(RestoreMath.formatBytes(Int64(RestoreMath.availableMemoryBytes())))）")
             } catch {
                 throw inferenceError("苹果视频超分会话启动失败", error)
             }
@@ -259,6 +268,7 @@ enum RestoreNativeVideoRunner {
         var pendingAudio: CMSampleBuffer?
         var processedFrames = 0
         var faceRestoredFrames = 0
+        var loggedFrameMilestone = false
 
         while reader.status == .reading {
             try state.checkCancellation()
@@ -313,6 +323,12 @@ enum RestoreNativeVideoRunner {
                     )
                 }
                 var faceRestoredImage: CGImage?
+                if !loggedFrameMilestone || processedFrames % 30 == 0 {
+                    loggedFrameMilestone = true
+                    RestoreJournal.line(
+                        "视频帧 \(processedFrames + 1)：\(configuration == nil ? "内置增强" : "苹果超分")输出 \(CVPixelBufferGetWidth(nativeOutput))×\(CVPixelBufferGetHeight(nativeOutput))，已补人脸 \(faceRestoredFrames) 帧，可用内存 \(RestoreMath.formatBytes(Int64(RestoreMath.availableMemoryBytes())))"
+                    )
+                }
                 if let activeFacePipeline = facePipeline {
                     do {
                         let nativeImage = try image(
@@ -326,11 +342,14 @@ enum RestoreNativeVideoRunner {
                             source: nativeImage,
                             session: activeFacePipeline.session,
                             spec: activeFacePipeline.spec,
-                            detailedLogging: false
+                            detailedLogging: processedFrames == 0
                         )
                         if restoredFaces > 0 {
                             faceRestoredImage = try canvas.makeImage()
                             faceRestoredFrames += 1
+                            if faceRestoredFrames == 1 {
+                                RestoreJournal.line("视频人脸补全：首帧补好 \(restoredFaces) 张脸，帧尺寸 \(nativeImage.width)×\(nativeImage.height)")
+                            }
                         }
                     } catch {
                         try state.checkCancellation()
@@ -447,7 +466,7 @@ enum RestoreNativeVideoRunner {
             notes.append("设备只支持倍率 \(supported)，改用 \(scaleFactor)×")
         }
         var tried = Set<String>()
-        for cap in [3840, 3072, 2560, 1920, 1280] {
+        for cap in [2560, 1920, 1280] {
             let size = RestoreMath.nativeVideoProcessingSize(
                 width: sourceWidth,
                 height: sourceHeight,
@@ -470,6 +489,11 @@ enum RestoreNativeVideoRunner {
             }
             guard !configuration.supportedPixelFormats.isEmpty else {
                 notes.append("\(key)@\(scaleFactor)× 无可用像素格式")
+                continue
+            }
+            // 模型没在机上时 downloadConfigurationModel() 会把 App 直接带走，这里先绕开。
+            guard configuration.configurationModelStatus == .ready else {
+                notes.append("\(key)@\(scaleFactor)× 模型状态 \(configuration.configurationModelStatus)")
                 continue
             }
             return (
