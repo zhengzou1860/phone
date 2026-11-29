@@ -62,6 +62,12 @@ func canvasPixel(_ canvas: RestorePixelCanvas, x: Int, y: Int) -> (UInt8, UInt8,
     return (bytes[offset], bytes[offset + 1], bytes[offset + 2], bytes[offset + 3])
 }
 
+func maskAlpha(_ image: CGImage, x: Int, y: Int) -> UInt8 {
+    guard let data = image.dataProvider?.data as Data? else { return 0 }
+    let bytes = (data as NSData).bytes.assumingMemoryBound(to: UInt8.self)
+    return bytes[y * image.bytesPerRow + x * 4 + 3]
+}
+
 let capped = RestoreMath.fittedSize(width: 4032, height: 3024, scale: 2, maxLongEdge: 4096)
 expect(capped.width == 4096 && capped.height == 3072, "12MP landscape capped at 4096 with aspect ratio")
 
@@ -364,17 +370,15 @@ let faceContour = [
     CGPoint(x: 30, y: 30), CGPoint(x: 10, y: 30)
 ]
 let contourMask = try RestoreFaceMath.contourMask(size: 128, contour: faceContour, transform: contourTransform)
-let contourCanvas = try RestorePixelCanvas(width: 128, height: 128, source: contourMask)
-expect(canvasPixel(contourCanvas, x: 48, y: 48).3 == 255, "face contour keeps the aligned facial interior opaque")
-expect(canvasPixel(contourCanvas, x: 110, y: 110).3 == 0, "face contour excludes forehead and background outside the transformed polygon")
-let contourOutsideEdge = canvasPixel(contourCanvas, x: 24, y: 48).3
+expect(maskAlpha(contourMask, x: 48, y: 48) == 255, "face contour keeps the aligned facial interior opaque")
+expect(maskAlpha(contourMask, x: 110, y: 110) == 0, "face contour excludes forehead and background outside the transformed polygon")
+let contourOutsideEdge = maskAlpha(contourMask, x: 24, y: 48)
 expect(contourOutsideEdge > 0 && contourOutsideEdge < 255, "face contour fades inward outside its transformed edge")
-let contourInsideEdge = canvasPixel(contourCanvas, x: 30, y: 48).3
+let contourInsideEdge = maskAlpha(contourMask, x: 30, y: 48)
 expect(contourInsideEdge > contourOutsideEdge, "face contour follows the transformed face geometry instead of a fixed ellipse")
 let chestContour = faceContour.map { CGPoint(x: $0.x, y: $0.y * 0.7) }
 let chestMask = try RestoreFaceMath.contourMask(size: 128, contour: chestContour, transform: contourTransform)
-let chestCanvas = try RestorePixelCanvas(width: 128, height: 128, source: chestMask)
-let chestAlpha = canvasPixel(chestCanvas, x: 40, y: 64).3
+let chestAlpha = maskAlpha(chestMask, x: 40, y: 64)
 expect(chestAlpha > 40 && chestAlpha < 65, "face contour keeps the upper-chest extension subtle")
 let encodedModelID = try JSONEncoder().encode(RestoreModelID.realESRGAN)
 let decodedModelID = try JSONDecoder().decode(RestoreModelID.self, from: encodedModelID)
