@@ -98,9 +98,12 @@ enum RestoreFaceRestorationRunner {
         progress: (@Sendable (Double, String) async -> Void)?
     ) async throws -> Int {
         try Task.checkCancellation()
-        let observations = try detectedObservations(in: source)
+        let scan = try detectedObservations(in: source)
+        let observations = scan.observations
         guard !observations.isEmpty else {
-            if detailedLogging { RestoreJournal.line("人脸补全：未检测到需要处理的人脸") }
+            if detailedLogging {
+                RestoreJournal.line("人脸补全：Vision 检出 \(scan.detected) 张、可用 0 张 · \(pixelStats(source))")
+            }
             await progress?(0.94, "未检测到人脸，保留超分结果")
             return 0
         }
@@ -162,7 +165,7 @@ enum RestoreFaceRestorationRunner {
             }
             let restoredObservations: [VNFaceObservation]
             do {
-                restoredObservations = try detectedObservations(in: enhanced)
+                restoredObservations = try detectedObservations(in: enhanced).observations
             } catch {
                 if detailedLogging {
                     RestoreJournal.line("人脸补全：跳过第 \(index + 1) 张脸，修复输出 landmarks 检测失败 · \(error.localizedDescription)")
@@ -277,14 +280,48 @@ enum RestoreFaceRestorationRunner {
         RestoreJournal.line("人脸补全内存：\(stage) · 可用 \(RestoreMath.formatBytes(Int64(RestoreMath.availableMemoryBytes())))")
     }
 
-    private static func detectedObservations(in image: CGImage) throws -> [VNFaceObservation] {
+    /// Vision 原始检出数与过滤后的可用数分开记录，否则「没脸」分不清是检测不到还是被尺寸门槛滤掉。
+    private struct FaceScan {
+        let detected: Int
+        let observations: [VNFaceObservation]
+    }
+
+    private static func detectedObservations(in image: CGImage) throws -> FaceScan {
         let request = VNDetectFaceLandmarksRequest()
         request.revision = VNDetectFaceLandmarksRequestRevision3
         let handler = VNImageRequestHandler(cgImage: image, orientation: .up)
         try handler.perform([request])
-        return (request.results as? [VNFaceObservation] ?? [])
-            .filter { $0.boundingBox.width * CGFloat(image.width) >= 24 && $0.boundingBox.height * CGFloat(image.height) >= 24 }
-            .sorted { $0.boundingBox.width * $0.boundingBox.height > $1.boundingBox.width * $1.boundingBox.height }
+        let found = (request.results as? [VNFaceObservation]) ?? []
+        return FaceScan(
+            detected: found.count,
+            observations: found
+                .filter { $0.boundingBox.width * CGFloat(image.width) >= 24 && $0.boundingBox.height * CGFloat(image.height) >= 24 }
+                .sorted { $0.boundingBox.width * $0.boundingBox.height > $1.boundingBox.width * $1.boundingBox.height }
+        )
+    }
+
+    /// 真机上没法直接看中间帧，用缩略采样的亮度判断送进人脸管线的到底是不是黑帧。
+    private static func pixelStats(_ image: CGImage) -> String {
+        let side = 32
+        var pixels = [UInt8](repeating: 0, count: side * side * 4)
+        guard let probe = CGContext(
+            data: &pixels,
+            width: side,
+            height: side,
+            bitsPerComponent: 8,
+            bytesPerRow: side * 4,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else { return "无法取样" }
+        probe.draw(image, in: CGRect(x: 0, y: 0, width: side, height: side))
+        var total = 0.0
+        var brightest = 0.0
+        for offset in stride(from: 0, to: pixels.count, by: 4) {
+            let luma = 0.2126 * Double(pixels[offset]) + 0.7152 * Double(pixels[offset + 1]) + 0.0722 * Double(pixels[offset + 2])
+            total += luma
+            brightest = max(brightest, luma)
+        }
+        return String(format: "画面 %d×%d，平均亮度 %.1f/255，最亮 %.0f/255", image.width, image.height, total / Double(side * side), brightest)
     }
 
     private static func alignment(for observation: VNFaceObservation, source: CGImage) -> FaceAlignment? {

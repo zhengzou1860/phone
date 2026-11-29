@@ -172,6 +172,10 @@ enum RestoreNativeVideoRunner {
             throw RestoreError.exportFailed("无法创建视频输出轨道")
         }
         writer.add(videoInput)
+        let videoAdaptor = AVAssetWriterInputPixelBufferAdaptor(
+            assetWriterInput: videoInput,
+            outputSettings: [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA]
+        )
         RestoreJournal.line("视频装配 2/5：写入器与画面输出轨道已接入")
 
         let audioOutput: AVAssetReaderTrackOutput?
@@ -341,7 +345,7 @@ enum RestoreNativeVideoRunner {
                 if !loggedFrameMilestone || processedFrames % 30 == 0 {
                     loggedFrameMilestone = true
                     RestoreJournal.line(
-                        "视频帧 \(processedFrames + 1)：\(configuration == nil ? "内置增强" : "苹果超分")输出 \(CVPixelBufferGetWidth(nativeOutput))×\(CVPixelBufferGetHeight(nativeOutput))，已补人脸 \(faceRestoredFrames) 帧，可用内存 \(RestoreMath.formatBytes(Int64(RestoreMath.availableMemoryBytes())))"
+                        "视频帧 \(processedFrames + 1)：\(configuration == nil ? "内置增强" : "苹果超分")输出 \(CVPixelBufferGetWidth(nativeOutput))×\(CVPixelBufferGetHeight(nativeOutput))·格式 \(pixelFormatCode(CVPixelBufferGetPixelFormatType(nativeOutput)))，已补人脸 \(faceRestoredFrames) 帧，可用内存 \(RestoreMath.formatBytes(Int64(RestoreMath.availableMemoryBytes())))"
                     )
                 }
                 if let activeFacePipeline = facePipeline {
@@ -372,15 +376,21 @@ enum RestoreNativeVideoRunner {
                         RestoreJournal.line("视频人脸补全在第 \(processedFrames + 1) 帧失败，后续保留超分结果：\(RestoreInferenceCore.diagnostic(for: error))")
                     }
                 }
-                let writerSample = try writerSampleBuffer(
+                let writerBuffer = try exportPixelBuffer(
                     from: nativeOutput,
                     faceRestoredImage: faceRestoredImage,
                     rotatesInputForProcessing: rotatesInputForProcessing,
-                    source: sampleBuffer,
                     outputSize: outputSize,
                     context: context
                 )
-                try await append(writerSample, to: videoInput, writer: writer, state: state)
+                try await appendVideo(
+                    writerBuffer,
+                    at: presentationTimeStamp,
+                    through: videoAdaptor,
+                    input: videoInput,
+                    writer: writer,
+                    state: state
+                )
                 try await appendAudio(
                     through: presentationTimeStamp,
                     output: audioOutput,
@@ -674,14 +684,13 @@ enum RestoreNativeVideoRunner {
         return portrait
     }
 
-    private static func writerSampleBuffer(
+    private static func exportPixelBuffer(
         from nativeOutput: CVPixelBuffer,
         faceRestoredImage: CGImage?,
         rotatesInputForProcessing: Bool,
-        source: CMSampleBuffer,
         outputSize: CGSize,
         context: CIContext
-    ) throws -> CMSampleBuffer {
+    ) throws -> CVPixelBuffer {
         let output = try pixelBuffer(
             width: Int(outputSize.width),
             height: Int(outputSize.height),
@@ -713,32 +722,31 @@ enum RestoreNativeVideoRunner {
                 forExport: true
             )
         }
-        var formatDescription: CMFormatDescription?
-        let formatStatus = CMVideoFormatDescriptionCreateForImageBuffer(
-            allocator: kCFAllocatorDefault,
-            imageBuffer: output,
-            formatDescriptionOut: &formatDescription
-        )
-        guard formatStatus == noErr, let formatDescription else {
-            throw RestoreError.exportFailed("无法创建输出帧格式（\(formatStatus)）")
+        return output
+    }
+
+    /// 直接用 AVAssetWriterInputPixelBufferAdaptor 追加画面，
+    /// 样本时长交给写入器自己算，避免手搭 CMSampleBuffer 时首帧就被拒。
+    private static func appendVideo(
+        _ buffer: CVPixelBuffer,
+        at presentationTimeStamp: CMTime,
+        through adaptor: AVAssetWriterInputPixelBufferAdaptor,
+        input: AVAssetWriterInput,
+        writer: AVAssetWriter,
+        state: CancellationState
+    ) async throws {
+        while !input.isReadyForMoreMediaData {
+            try state.checkCancellation()
+            guard writer.status == .writing else {
+                throw exportError("视频输出轨道不可用", writer.error)
+            }
+            try await Task.sleep(nanoseconds: 5_000_000)
         }
-        var timing = CMSampleTimingInfo(
-            duration: CMSampleBufferGetDuration(source),
-            presentationTimeStamp: CMSampleBufferGetPresentationTimeStamp(source),
-            decodeTimeStamp: .invalid
-        )
-        var sampleBuffer: CMSampleBuffer?
-        let sampleStatus = CMSampleBufferCreateReadyWithImageBuffer(
-            allocator: kCFAllocatorDefault,
-            imageBuffer: output,
-            formatDescription: formatDescription,
-            sampleTiming: &timing,
-            sampleBufferOut: &sampleBuffer
-        )
-        guard sampleStatus == noErr, let sampleBuffer else {
-            throw RestoreError.exportFailed("无法创建输出视频帧（\(sampleStatus)）")
+        try state.checkCancellation()
+        guard adaptor.append(buffer, withPresentationTime: presentationTimeStamp) else {
+            let detail = writer.error.map { RestoreInferenceCore.diagnostic(for: $0) } ?? "写入器未给出错误"
+            throw RestoreError.exportFailed("无法追加媒体样本：\(detail)")
         }
-        return sampleBuffer
     }
 
     private static func aspectFit(_ image: CIImage, in size: CGSize) -> CIImage {
@@ -880,7 +888,7 @@ enum RestoreNativeVideoRunner {
     }
 
     private static func exportError(_ message: String, _ error: Error?) -> RestoreError {
-        RestoreError.exportFailed(error.map { "\(message)：\($0.localizedDescription)" } ?? message)
+        RestoreError.exportFailed(error.map { "\(message)：\(RestoreInferenceCore.diagnostic(for: $0))" } ?? message)
     }
 
     private static func inferenceError(_ message: String, _ error: Error) -> RestoreError {
