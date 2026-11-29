@@ -848,7 +848,7 @@ enum RestoreNativeVideoRunner {
     }
 
     private static func describePixelFormats(_ formats: [OSType]) -> String {
-        formats.prefix(5).map(pixelFormatCode).joined(separator: "/")
+        formats.prefix(5).map { pixelFormatCode($0) }.joined(separator: "/")
     }
 
     private static func pixelBuffer(

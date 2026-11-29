@@ -30,15 +30,6 @@ enum RestoreJournal {
         try? data.write(to: url, options: .atomic)
     }
 
-    /// AVFoundation 的参数不合规时抛的是 Objective-C 异常，Swift 的 do/catch 接不住，
-    /// 只能先把异常名和调用栈落进日志，进程随后仍会被系统终止。
-    static func installCrashHandlers() {
-        NSSetUncaughtExceptionHandler { exception in
-            let frames = exception.callStackSymbols.prefix(6).joined(separator: " ／ ")
-            line("未捕获异常：\(exception.name.rawValue) · \(exception.reason ?? "无说明") · \(frames)")
-        }
-    }
-
     static func exportSnapshot(details: String) throws -> URL {
         let formatter = ISO8601DateFormatter()
         formatter.formatOptions = [.withInternetDateTime]
@@ -80,5 +71,18 @@ enum RestoreJournal {
     private static func readLinesLocked() -> [String] {
         guard let url, let text = try? String(contentsOf: url, encoding: .utf8) else { return [] }
         return text.split(separator: "\n").map(String.init)
+    }
+}
+
+/// AVFoundation 参数不合规时抛的是 Objective-C 异常，Swift 的 do/catch 接不住。
+/// 这里把异常名和调用栈先落进日志，进程随后仍会被系统终止。
+private func restoreLogUncaughtException(_ exception: NSException) {
+    let frames = exception.callStackSymbols.prefix(6).joined(separator: " ／ ")
+    RestoreJournal.line("未捕获异常：\(exception.name.rawValue) · \(exception.reason ?? "无说明") · \(frames)")
+}
+
+extension RestoreJournal {
+    static func installCrashHandlers() {
+        NSSetUncaughtExceptionHandler(restoreLogUncaughtException)
     }
 }
