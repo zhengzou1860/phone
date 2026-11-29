@@ -54,12 +54,12 @@ struct RestoreMath {
         let outputBytes = alignedRGBAStride(width: max(0, outputWidth), height: max(0, outputHeight))
         let nativeTotal = nativeBytes > UInt64.max / 3 ? UInt64.max : nativeBytes * 3
         let inputTotal = inputBytes > UInt64.max / 2 ? UInt64.max : inputBytes * 2
-        let sum = UInt64.addingReportingOverflow(reserve, nativeTotal)
-        guard !sum.overflow else { return UInt64.max }
-        let withInput = UInt64.addingReportingOverflow(sum.partialValue, inputTotal)
-        guard !withInput.overflow else { return UInt64.max }
-        let withOutput = UInt64.addingReportingOverflow(withInput.partialValue, outputBytes)
-        return withOutput.overflow ? UInt64.max : withOutput.partialValue
+        let sum = reserve &+ nativeTotal
+        guard sum >= reserve else { return UInt64.max }
+        let withInput = sum &+ inputTotal
+        guard withInput >= sum else { return UInt64.max }
+        let withOutput = withInput &+ outputBytes
+        return withOutput >= withInput ? withOutput : UInt64.max
     }
 
     static func videoFaceMemoryIsSufficient(availableBytes: UInt64, sourceWidth: Int, sourceHeight: Int, outputWidth: Int, outputHeight: Int) -> Bool {
@@ -81,13 +81,16 @@ struct RestoreMath {
 
     private static func alignedRGBAStride(width: Int, height: Int) -> UInt64 {
         guard width > 0, height > 0 else { return 0 }
-        let bytes = UInt64.multipliedReportingOverflow(UInt64(width), 4)
-        guard !bytes.overflow else { return UInt64.max }
-        let expanded = UInt64.addingReportingOverflow(bytes.partialValue, 15)
-        guard !expanded.overflow else { return UInt64.max }
-        let row = (expanded.partialValue / 16) * 16
-        let padded = UInt64.multipliedReportingOverflow(row, UInt64(height))
-        return padded.overflow ? UInt64.max : padded.partialValue
+        let wideWidth = UInt64(width)
+        guard wideWidth <= UInt64.max / 4 else { return UInt64.max }
+        let bytes = wideWidth &* 4
+        let expanded = bytes &+ 15
+        guard expanded >= bytes else { return UInt64.max }
+        let row = (expanded / 16) * 16
+        let wideHeight = UInt64(height)
+        guard wideHeight <= UInt64.max / row else { return UInt64.max }
+        let padded = row &* wideHeight
+        return padded
     }
 
     static func formatBytes(_ bytes: Int) -> String {
