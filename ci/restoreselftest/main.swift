@@ -319,7 +319,7 @@ let outputRemapResidual = zip(restoredFiveSample, uploadedSourceFive).map { poin
     return (deltaX * deltaX + deltaY * deltaY).squareRoot()
 }.max() ?? .infinity
 let oldRoundTripResidual = zip(restoredFiveSample, uploadedSourceFive).map { point -> Double in
-    let mapped = uploadedInputTransform.matrix.inverted().applying(point.0)
+    let mapped = point.0.applying(uploadedInputTransform.matrix.inverted())
     let deltaX = Double(mapped.x - point.1.x)
     let deltaY = Double(mapped.y - point.1.y)
     return (deltaX * deltaX + deltaY * deltaY).squareRoot()
