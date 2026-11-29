@@ -302,6 +302,30 @@ expect((0..<5).allSatisfy { index in
     return abs(point.x - expected.x) < 0.0001 && abs(point.y - expected.y) < 0.0001
 }, "face alignment removes in-plane face rotation")
 expect(RestoreFaceMath.similarityTransform(from: Array(repeating: CGPoint(x: 10, y: 10), count: 5)) == nil, "face alignment rejects degenerate landmarks")
+let uploadedSourceFive = [
+    CGPoint(x: 275.0, y: 382.1667), CGPoint(x: 348.3333, y: 364.6667),
+    CGPoint(x: 321.0, y: 431.0), CGPoint(x: 296.0, y: 453.0), CGPoint(x: 366.0, y: 438.0)
+]
+let uploadedInputTransform = RestoreFaceMath.similarityTransform(from: uploadedSourceFive)!
+let restoredFiveSample = [
+    CGPoint(x: 194.0, y: 238.5), CGPoint(x: 319.3333, y: 239.0),
+    CGPoint(x: 255.3333, y: 335.3333), CGPoint(x: 200.0, y: 360.0), CGPoint(x: 319.0, y: 362.0)
+]
+let outputToSource = RestoreFaceMath.similarityTransform(from: restoredFiveSample, to: uploadedSourceFive)!
+let outputRemapResidual = zip(restoredFiveSample, uploadedSourceFive).map { point -> Double in
+    let mapped = outputToSource.apply(point.0)
+    let deltaX = Double(mapped.x - point.1.x)
+    let deltaY = Double(mapped.y - point.1.y)
+    return (deltaX * deltaX + deltaY * deltaY).squareRoot()
+}.max() ?? .infinity
+let oldRoundTripResidual = zip(restoredFiveSample, uploadedSourceFive).map { point -> Double in
+    let mapped = uploadedInputTransform.matrix.inverted().applying(point.0)
+    let deltaX = Double(mapped.x - point.1.x)
+    let deltaY = Double(mapped.y - point.1.y)
+    return (deltaX * deltaX + deltaY * deltaY).squareRoot()
+}.max() ?? .infinity
+expect(outputRemapResidual < 5, "real GFPGAN output five points realign to the uploaded source face within source-pixel accuracy (\(outputRemapResidual)px)")
+expect(oldRoundTripResidual > outputRemapResidual + 0.25, "direct output-to-source mapping improves on reusing the input inverse transform (\(oldRoundTripResidual)px versus \(outputRemapResidual)px)")
 let alignmentTransform = RestoreFaceTransform(
     matrix: CGAffineTransform(a: 2, b: 0, c: 0, d: 2, tx: 8, ty: 12),
     scale: 2
@@ -377,6 +401,12 @@ let contourOutsideEdge = maskAlpha(contourMask, x: 24, y: 48)
 expect(contourOutsideEdge > 0 && contourOutsideEdge < 255, "face contour fades inward outside its transformed edge")
 let contourInsideEdge = maskAlpha(contourMask, x: 30, y: 48)
 expect(contourInsideEdge > contourOutsideEdge, "face contour follows the transformed face geometry instead of a fixed ellipse")
+let restoredContourMask = try RestoreFaceMath.contourMask(
+    size: 128,
+    contour: faceContour,
+    transform: RestoreFaceTransform(matrix: .identity, scale: 1)
+)
+expect(maskAlpha(restoredContourMask, x: 20, y: 20) >= 250 && maskAlpha(restoredContourMask, x: 110, y: 110) == 0, "restored-output contour mask stays in the GFPGAN output coordinate space")
 let chestContour = faceContour.map { CGPoint(x: $0.x, y: $0.y * 0.7) }
 let chestMask = try RestoreFaceMath.contourMask(size: 128, contour: chestContour, transform: contourTransform)
 let chestAlpha = maskAlpha(chestMask, x: 60, y: 127)

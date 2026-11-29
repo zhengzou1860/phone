@@ -5,6 +5,11 @@ import Vision
 import os
 
 enum RestoreFaceRestorationRunner {
+    private struct FaceAlignment {
+        let sourceFive: [CGPoint]
+        let transform: RestoreFaceTransform
+    }
+
     static let maximumFaces = 8
     private static let minimumAvailableMemory: UInt64 = 896 * 1024 * 1024
 
@@ -16,13 +21,7 @@ enum RestoreFaceRestorationRunner {
         progress: @escaping @Sendable (Double, String) async -> Void
     ) async throws -> Int {
         try Task.checkCancellation()
-        let request = VNDetectFaceLandmarksRequest()
-        request.revision = VNDetectFaceLandmarksRequestRevision3
-        let handler = VNImageRequestHandler(cgImage: source, orientation: .up)
-        try handler.perform([request])
-        let observations = (request.results as? [VNFaceObservation] ?? [])
-            .filter { $0.boundingBox.width * CGFloat(source.width) >= 24 && $0.boundingBox.height * CGFloat(source.height) >= 24 }
-            .sorted { $0.boundingBox.width * $0.boundingBox.height > $1.boundingBox.width * $1.boundingBox.height }
+        let observations = try detectedObservations(in: source)
         guard !observations.isEmpty else {
             RestoreJournal.line("人脸补全：未检测到需要处理的人脸")
             await progress(0.94, "未检测到人脸，保留超分结果")
@@ -44,24 +43,19 @@ enum RestoreFaceRestorationRunner {
         var completed = 0
         for (index, observation) in selected.enumerated() {
             try Task.checkCancellation()
-            guard let transform = alignment(for: observation, source: source) else {
+            guard let alignment = alignment(for: observation, source: source) else {
                 RestoreJournal.line("人脸补全：跳过五官 landmarks 不完整的脸 \(index + 1)")
                 continue
             }
-            let mask: CGImage
-            if let contour = landmarkPoints(observation.landmarks?.faceContour, observation: observation, source: source), !contour.isEmpty {
-                mask = try RestoreFaceMath.contourMask(size: spec.tileSize, contour: contour, transform: transform)
-            } else {
-                mask = try RestoreFaceMath.featherMask(size: spec.tileSize)
-            }
+            RestoreJournal.line("原图人脸五点：\(describe(alignment.sourceFive))")
             RestoreJournal.line(String(
                 format: "人脸对齐：缩放 %.3f，旋转 %.1f°，平移 (%.1f, %.1f)",
-                transform.scale,
-                atan2(transform.matrix.b, transform.matrix.a) * 180 / Double.pi,
-                transform.matrix.tx,
-                transform.matrix.ty
+                alignment.transform.scale,
+                atan2(alignment.transform.matrix.b, alignment.transform.matrix.a) * 180 / Double.pi,
+                alignment.transform.matrix.tx,
+                alignment.transform.matrix.ty
             ))
-            guard let aligned = try? RestoreFaceMath.alignedImage(source: source, transform: transform, size: spec.tileSize) else {
+            guard let aligned = try? RestoreFaceMath.alignedImage(source: source, transform: alignment.transform, size: spec.tileSize) else {
                 throw RestoreError.inferenceFailed("无法对齐人脸")
             }
             let restored: CGImage
@@ -78,13 +72,85 @@ enum RestoreFaceRestorationRunner {
                 format: "GFPGAN 输出变化：平均 RGB 差 %.2f/255，变化 %d 个像素",
                 modelDifference.mean, modelDifference.changedPixels
             ))
+            let restoredObservations: [VNFaceObservation]
+            do {
+                restoredObservations = try detectedObservations(in: restored)
+            } catch {
+                RestoreJournal.line("人脸补全：跳过第 \(index + 1) 张脸，修复输出 landmarks 检测失败 · \(error.localizedDescription)")
+                continue
+            }
+            guard let restoredObservation = restoredObservations.first,
+                  let restoredFive = fivePoints(for: restoredObservation, imageSize: CGSize(width: restored.width, height: restored.height)) else {
+                RestoreJournal.line("人脸补全：跳过第 \(index + 1) 张脸，修复输出五官 landmarks 不完整")
+                continue
+            }
+            guard let pasteTransform = RestoreFaceMath.similarityTransform(from: restoredFive, to: alignment.sourceFive) else {
+                RestoreJournal.line("人脸补全：跳过第 \(index + 1) 张脸，无法计算输出到原图的五点变换")
+                continue
+            }
+            let residual = zip(restoredFive, alignment.sourceFive).map { pair -> Double in
+                let mapped = pasteTransform.apply(pair.0)
+                let deltaX = Double(mapped.x - pair.1.x)
+                let deltaY = Double(mapped.y - pair.1.y)
+                return (deltaX * deltaX + deltaY * deltaY).squareRoot()
+            }.max() ?? .infinity
+            let faceSize = max(
+                observation.boundingBox.width * CGFloat(source.width),
+                observation.boundingBox.height * CGFloat(source.height)
+            )
+            guard residual <= max(8, Double(faceSize) * 0.08) else {
+                RestoreJournal.line(String(
+                    format: "人脸补全：跳过第 %d 张脸，五点重映射残差过大 %.2f px",
+                    index + 1, residual
+                ))
+                continue
+            }
+            RestoreJournal.line("GFPGAN 输出五点：\(describe(restoredFive))")
+            RestoreJournal.line(String(
+                format: "人脸贴回：缩放 %.3f，旋转 %.1f°，平移 (%.1f, %.1f)，五点最大残差 %.4f px",
+                pasteTransform.scale,
+                atan2(pasteTransform.matrix.b, pasteTransform.matrix.a) * 180 / Double.pi,
+                pasteTransform.matrix.tx,
+                pasteTransform.matrix.ty,
+                residual
+            ))
+            let mask: CGImage
+            if let contour = landmarkPoints(
+                restoredObservation.landmarks?.faceContour,
+                observation: restoredObservation,
+                imageSize: CGSize(width: restored.width, height: restored.height)
+            ), !contour.isEmpty {
+                mask = try RestoreFaceMath.contourMask(
+                    size: spec.tileSize,
+                    contour: contour,
+                    transform: RestoreFaceTransform(matrix: .identity, scale: 1)
+                )
+                RestoreJournal.line("人脸遮罩：使用 GFPGAN 输出人脸轮廓")
+            } else if let contour = landmarkPoints(
+                observation.landmarks?.faceContour,
+                observation: observation,
+                imageSize: CGSize(width: source.width, height: source.height)
+            ), !contour.isEmpty {
+                mask = try RestoreFaceMath.contourMask(
+                    size: spec.tileSize,
+                    contour: contour,
+                    transform: RestoreFaceTransform(
+                        matrix: pasteTransform.matrix.inverted(),
+                        scale: 1 / pasteTransform.scale
+                    )
+                )
+                RestoreJournal.line("人脸遮罩：输出轮廓不可用，使用原图轮廓映射")
+            } else {
+                mask = try RestoreFaceMath.featherMask(size: spec.tileSize)
+                RestoreJournal.line("人脸遮罩：输出与原图轮廓均不可用，使用羽化遮罩")
+            }
             guard let patch = maskedPatch(image: restored, mask: mask) else {
                 throw RestoreError.inferenceFailed("无法生成人脸融合图像")
             }
             guard let before = canvas.data.mutableCopy() as? NSMutableData else {
                 throw RestoreError.inferenceFailed("无法比对人脸补全结果")
             }
-            RestoreFaceMath.paste(patch: patch, transform: transform, source: source, canvas: canvas)
+            RestoreFaceMath.paste(patch: patch, transform: pasteTransform, source: source, canvas: canvas)
             let canvasDifference = difference(before: before, after: canvas.data, width: canvas.width, height: canvas.height, bytesPerRow: canvas.bytesPerRow)
             guard canvasDifference.changedPixels > 0 else {
                 throw RestoreError.inferenceFailed("人脸补全结果没有写入图像")
@@ -116,51 +182,60 @@ enum RestoreFaceRestorationRunner {
         RestoreJournal.line("人脸补全内存：\(stage) · 可用 \(RestoreMath.formatBytes(Int(os_proc_available_memory())))")
     }
 
-    private static func alignment(for observation: VNFaceObservation, source: CGImage) -> RestoreFaceTransform? {
-        guard let landmarks = observation.landmarks else { return nil }
-        func center(_ region: VNFaceLandmarkRegion2D?) -> CGPoint? {
-            guard let points = landmarkPoints(region, observation: observation, source: source), !points.isEmpty else { return nil }
-            return CGPoint(
-                x: points.reduce(0) { $0 + $1.x } / CGFloat(points.count),
-                y: points.reduce(0) { $0 + $1.y } / CGFloat(points.count)
-            )
-        }
-        guard let firstEye = center(landmarks.leftEye),
-              let secondEye = center(landmarks.rightEye),
-              let nose = noseTip(landmarks.nose, observation: observation, source: source),
-              let mouth = mouthCorners(landmarks.outerLips, observation: observation, source: source) else { return nil }
-        let eyes = [firstEye, secondEye].sorted { $0.x < $1.x }
-        let transform = RestoreFaceMath.similarityTransform(from: [eyes[0], eyes[1], nose, mouth.left, mouth.right])
+    private static func detectedObservations(in image: CGImage) throws -> [VNFaceObservation] {
+        let request = VNDetectFaceLandmarksRequest()
+        request.revision = VNDetectFaceLandmarksRequestRevision3
+        let handler = VNImageRequestHandler(cgImage: image, orientation: .up)
+        try handler.perform([request])
+        return (request.results as? [VNFaceObservation] ?? [])
+            .filter { $0.boundingBox.width * CGFloat(image.width) >= 24 && $0.boundingBox.height * CGFloat(image.height) >= 24 }
+            .sorted { $0.boundingBox.width * $0.boundingBox.height > $1.boundingBox.width * $1.boundingBox.height }
+    }
+
+    private static func alignment(for observation: VNFaceObservation, source: CGImage) -> FaceAlignment? {
+        let imageSize = CGSize(width: source.width, height: source.height)
+        guard let sourceFive = fivePoints(for: observation, imageSize: imageSize),
+              let transform = RestoreFaceMath.similarityTransform(from: sourceFive) else { return nil }
         let faceWidth = observation.boundingBox.width * CGFloat(source.width)
         let faceHeight = observation.boundingBox.height * CGFloat(source.height)
-        guard let transform, min(faceWidth, faceHeight) * transform.scale >= 32 else { return nil }
-        return transform
+        guard min(faceWidth, faceHeight) * transform.scale >= 32 else { return nil }
+        return FaceAlignment(sourceFive: sourceFive, transform: transform)
     }
 
-    private static func noseTip(_ region: VNFaceLandmarkRegion2D?, observation: VNFaceObservation, source: CGImage) -> CGPoint? {
-        guard let points = landmarkPoints(region, observation: observation, source: source), !points.isEmpty else { return nil }
+    private static func fivePoints(for observation: VNFaceObservation, imageSize: CGSize) -> [CGPoint]? {
+        guard let landmarks = observation.landmarks,
+              let firstEye = center(landmarks.leftEye, observation: observation, imageSize: imageSize),
+              let secondEye = center(landmarks.rightEye, observation: observation, imageSize: imageSize),
+              let nose = noseTip(landmarks.nose, observation: observation, imageSize: imageSize),
+              let mouth = mouthCorners(landmarks.outerLips, observation: observation, imageSize: imageSize) else { return nil }
+        let eyes = [firstEye, secondEye].sorted { $0.x < $1.x }
+        return [eyes[0], eyes[1], nose, mouth.left, mouth.right]
+    }
+
+    private static func center(_ region: VNFaceLandmarkRegion2D?, observation: VNFaceObservation, imageSize: CGSize) -> CGPoint? {
+        guard let points = landmarkPoints(region, observation: observation, imageSize: imageSize), !points.isEmpty else { return nil }
+        return average(points)
+    }
+
+    private static func noseTip(_ region: VNFaceLandmarkRegion2D?, observation: VNFaceObservation, imageSize: CGSize) -> CGPoint? {
+        guard let points = landmarkPoints(region, observation: observation, imageSize: imageSize), !points.isEmpty else { return nil }
         let lowest = points.map { $0.y }.max() ?? 0
-        let tipPoints = points.filter { $0.y >= lowest - CGFloat(source.height) * 0.008 }
-        return average(tipPoints)
+        return average(points.filter { $0.y >= lowest - imageSize.height * 0.008 })
     }
 
-    private static func mouthCorners(_ region: VNFaceLandmarkRegion2D?, observation: VNFaceObservation, source: CGImage) -> (left: CGPoint, right: CGPoint)? {
-        guard let points = landmarkPoints(region, observation: observation, source: source), points.count >= 4 else { return nil }
+    private static func mouthCorners(_ region: VNFaceLandmarkRegion2D?, observation: VNFaceObservation, imageSize: CGSize) -> (left: CGPoint, right: CGPoint)? {
+        guard let points = landmarkPoints(region, observation: observation, imageSize: imageSize), points.count >= 4 else { return nil }
         let minimumX = points.map { $0.x }.min() ?? 0
         let maximumX = points.map { $0.x }.max() ?? 0
         let span = maximumX - minimumX
         guard span > 1 else { return nil }
         let edge = span * 0.18
-        let leftPoints = points.filter { $0.x <= minimumX + edge }
-        let rightPoints = points.filter { $0.x >= maximumX - edge }
-        return (average(leftPoints), average(rightPoints))
+        return (average(points.filter { $0.x <= minimumX + edge }), average(points.filter { $0.x >= maximumX - edge }))
     }
 
-    private static func landmarkPoints(_ region: VNFaceLandmarkRegion2D?, observation: VNFaceObservation, source: CGImage) -> [CGPoint]? {
+    private static func landmarkPoints(_ region: VNFaceLandmarkRegion2D?, observation: VNFaceObservation, imageSize: CGSize) -> [CGPoint]? {
         guard let points = region?.normalizedPoints, !points.isEmpty else { return nil }
-        let box = observation.boundingBox
-        let size = CGSize(width: source.width, height: source.height)
-        return points.map { RestoreFaceMath.imagePoint($0, faceBox: box, imageSize: size) }
+        return points.map { RestoreFaceMath.imagePoint($0, faceBox: observation.boundingBox, imageSize: imageSize) }
     }
 
     private static func average(_ points: [CGPoint]) -> CGPoint {
@@ -168,6 +243,10 @@ enum RestoreFaceRestorationRunner {
             x: points.reduce(0) { $0 + $1.x } / CGFloat(points.count),
             y: points.reduce(0) { $0 + $1.y } / CGFloat(points.count)
         )
+    }
+
+    private static func describe(_ points: [CGPoint]) -> String {
+        points.map { String(format: "(%.1f, %.1f)", $0.x, $0.y) }.joined(separator: " ")
     }
 
     private static func maskedPatch(image: CGImage, mask: CGImage) -> CGImage? {
