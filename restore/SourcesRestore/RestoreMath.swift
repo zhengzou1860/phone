@@ -54,10 +54,12 @@ struct RestoreMath {
         let outputBytes = alignedRGBAStride(width: max(0, outputWidth), height: max(0, outputHeight))
         let nativeTotal = nativeBytes > UInt64.max / 3 ? UInt64.max : nativeBytes * 3
         let inputTotal = inputBytes > UInt64.max / 2 ? UInt64.max : inputBytes * 2
-        return reserve
-            .adding(nativeTotal, saturatingAt: UInt64.max)
-            .adding(inputTotal, saturatingAt: UInt64.max)
-            .adding(outputBytes, saturatingAt: UInt64.max)
+        let sum = UInt64.addingReportingOverflow(reserve, nativeTotal)
+        guard !sum.overflow else { return UInt64.max }
+        let withInput = UInt64.addingReportingOverflow(sum.partialValue, inputTotal)
+        guard !withInput.overflow else { return UInt64.max }
+        let withOutput = UInt64.addingReportingOverflow(withInput.partialValue, outputBytes)
+        return withOutput.overflow ? UInt64.max : withOutput.partialValue
     }
 
     static func videoFaceMemoryIsSufficient(availableBytes: UInt64, sourceWidth: Int, sourceHeight: Int, outputWidth: Int, outputHeight: Int) -> Bool {
@@ -70,17 +72,21 @@ struct RestoreMath {
     }
 
     static func availableMemoryBytes() -> UInt64 {
+        #if os(iOS) || os(tvos) || os(watchOS)
         UInt64(max(0, os_proc_available_memory()))
+        #else
+        0
+        #endif
     }
 
     private static func alignedRGBAStride(width: Int, height: Int) -> UInt64 {
         guard width > 0, height > 0 else { return 0 }
-        let bytes = UInt64(width).multiplyingReportingOverflow(by: 4)
+        let bytes = UInt64.multipliedReportingOverflow(UInt64(width), 4)
         guard !bytes.overflow else { return UInt64.max }
-        let expanded = bytes.partialValue.addingReportingOverflow(15)
+        let expanded = UInt64.addingReportingOverflow(bytes.partialValue, 15)
         guard !expanded.overflow else { return UInt64.max }
         let row = (expanded.partialValue / 16) * 16
-        let padded = row.multiplyingReportingOverflow(by: UInt64(height))
+        let padded = UInt64.multipliedReportingOverflow(row, UInt64(height))
         return padded.overflow ? UInt64.max : padded.partialValue
     }
 
