@@ -49,7 +49,7 @@ enum RestoreFaceRestorationRunner {
                 RestoreJournal.line("人脸补全：跳过五官 landmarks 不完整的脸 \(index + 1)")
                 continue
             }
-            guard let aligned = alignedFace(source: source, transform: transform, size: spec.tileSize) else {
+            guard let aligned = try? RestoreFaceMath.alignedImage(source: source, transform: transform, size: spec.tileSize) else {
                 throw RestoreError.inferenceFailed("无法对齐人脸")
             }
             let restored: CGImage
@@ -156,24 +156,6 @@ enum RestoreFaceRestorationRunner {
             x: points.reduce(0) { $0 + $1.x } / CGFloat(points.count),
             y: points.reduce(0) { $0 + $1.y } / CGFloat(points.count)
         )
-    }
-
-    private static func alignedFace(source: CGImage, transform: RestoreFaceTransform, size: Int) -> CGImage? {
-        guard let context = CGContext(
-            data: nil,
-            width: size,
-            height: size,
-            bitsPerComponent: 8,
-            bytesPerRow: size * 4,
-            space: CGColorSpaceCreateDeviceRGB(),
-            bitmapInfo: CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.premultipliedLast.rawValue
-        ) else { return nil }
-        context.setFillColor(CGColor(red: 0, green: 0, blue: 0, alpha: 1))
-        context.fill(CGRect(x: 0, y: 0, width: size, height: size))
-        context.interpolationQuality = .high
-        context.concatenate(RestoreFaceMath.coreGraphicsTransform(transform, size: size))
-        context.draw(source, in: CGRect(x: 0, y: 0, width: source.width, height: source.height))
-        return context.makeImage()
     }
 
     private static func maskedPatch(image: CGImage, mask: CGImage) -> CGImage? {

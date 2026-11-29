@@ -68,17 +68,50 @@ enum RestoreFaceMath {
         )
     }
 
-    static func coreGraphicsTransform(_ transform: RestoreFaceTransform, size: Int) -> CGAffineTransform {
-        let matrix = transform.matrix
-        let height = Double(size)
-        return CGAffineTransform(
-            a: matrix.a,
-            b: -matrix.b,
-            c: -matrix.c,
-            d: matrix.d,
-            tx: matrix.c * height + matrix.tx,
-            ty: height - matrix.d * height - matrix.ty
-        )
+    static func alignedImage(source: CGImage, transform: RestoreFaceTransform, size: Int) throws -> CGImage {
+        let sourceCanvas = try RestorePixelCanvas(width: source.width, height: source.height, source: source)
+        let bytesPerRow = ((size * 4 + 15) / 16) * 16
+        guard let data = NSMutableData(length: bytesPerRow * size) else {
+            throw RestoreError.inferenceFailed("无法分配人脸对齐图像")
+        }
+        let sourceBytes = sourceCanvas.data.mutableBytes.assumingMemoryBound(to: UInt8.self)
+        let outputBytes = data.mutableBytes.assumingMemoryBound(to: UInt8.self)
+        let inverse = transform.matrix.inverted()
+        for y in 0..<size {
+            for x in 0..<size {
+                let point = CGPoint(x: Double(x) + 0.5, y: Double(y) + 0.5).applying(inverse)
+                let sample = bilinearSample(
+                    sourceBytes,
+                    bytesPerRow: sourceCanvas.bytesPerRow,
+                    width: sourceCanvas.width,
+                    height: sourceCanvas.height,
+                    x: point.x - 0.5,
+                    y: point.y - 0.5
+                )
+                let offset = y * bytesPerRow + x * 4
+                outputBytes[offset] = UInt8(sample.red)
+                outputBytes[offset + 1] = UInt8(sample.green)
+                outputBytes[offset + 2] = UInt8(sample.blue)
+                outputBytes[offset + 3] = 255
+            }
+        }
+        guard let provider = CGDataProvider(data: data as CFData),
+              let image = CGImage(
+                width: size,
+                height: size,
+                bitsPerComponent: 8,
+                bitsPerPixel: 32,
+                bytesPerRow: bytesPerRow,
+                space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.premultipliedLast.rawValue,
+                provider: provider,
+                decode: nil,
+                shouldInterpolate: false,
+                intent: .defaultIntent
+              ) else {
+            throw RestoreError.inferenceFailed("无法创建对齐人脸图像")
+        }
+        return image
     }
 
     static func paste(patch: CGImage, transform: RestoreFaceTransform, source: CGImage, canvas: RestorePixelCanvas) {
@@ -132,7 +165,7 @@ enum RestoreFaceMath {
         }
     }
 
-    private static func bilinearSample(
+    static func bilinearSample(
         _ bytes: UnsafePointer<UInt8>,
         bytesPerRow: Int,
         width: Int,

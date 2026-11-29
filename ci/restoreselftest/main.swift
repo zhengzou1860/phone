@@ -294,22 +294,21 @@ expect((0..<5).allSatisfy { index in
     return abs(point.x - expected.x) < 0.0001 && abs(point.y - expected.y) < 0.0001
 }, "face alignment removes in-plane face rotation")
 expect(RestoreFaceMath.similarityTransform(from: Array(repeating: CGPoint(x: 10, y: 10), count: 5)) == nil, "face alignment rejects degenerate landmarks")
-let contextFaceSource = CGPoint(x: 140, y: 90)
-let contextAligned = rotatedFace.apply(contextFaceSource)
-let contextInput = CGPoint(x: contextFaceSource.x, y: 512 - contextFaceSource.y)
-let contextPoint = contextInput.applying(RestoreFaceMath.coreGraphicsTransform(rotatedFace, size: 512))
-expect(abs(contextPoint.x - contextAligned.x) < 0.0001 && abs(contextPoint.y - (512 - contextAligned.y)) < 0.0001, "face alignment converts upper-left landmarks into Core Graphics coordinates")
-expect((0..<5).allSatisfy { index in
-    let sourcePoint = rotatedFaceSource[index]
-    let mapped = CGPoint(x: sourcePoint.x, y: 512 - sourcePoint.y)
-        .applying(RestoreFaceMath.coreGraphicsTransform(rotatedFace, size: 512))
-    return abs(mapped.x - RestoreFaceMath.template[index].x) < 0.0001
-        && abs(mapped.y - (512 - RestoreFaceMath.template[index].y)) < 0.0001
-}, "rotated face alignment maps every landmark into the GFPGAN template")
-let inverseFace = RestoreFaceTransform(matrix: rotatedFace.matrix.inverted(), scale: 1 / rotatedFace.scale)
-let patchPoint = CGPoint(x: contextAligned.x, y: 512 - contextAligned.y)
-let pastedPoint = patchPoint.applying(RestoreFaceMath.coreGraphicsTransform(inverseFace, size: 512))
-expect(abs(pastedPoint.x - contextFaceSource.x) < 0.0001 && abs(pastedPoint.y - (512 - contextFaceSource.y)) < 0.0001, "face patch inverse transform returns to the source location")
+let alignmentTransform = RestoreFaceTransform(
+    matrix: CGAffineTransform(a: 2, b: 0, c: 0, d: 2, tx: 8, ty: 12),
+    scale: 2
+)
+let alignmentSource = try quadrantImage(width: 64, height: 64)
+let alignedImage = try RestoreFaceMath.alignedImage(source: alignmentSource, transform: alignmentTransform, size: 128)
+let alignedCanvas = try RestorePixelCanvas(width: 128, height: 128, source: alignedImage)
+let alignedTopLeft = canvasPixel(alignedCanvas, x: 40, y: 44)
+let alignedTopRight = canvasPixel(alignedCanvas, x: 104, y: 44)
+let alignedBottomLeft = canvasPixel(alignedCanvas, x: 40, y: 108)
+let alignedBottomRight = canvasPixel(alignedCanvas, x: 104, y: 108)
+expect(alignedTopLeft.0 > 240 && alignedTopLeft.1 == 0 && alignedTopLeft.2 == 0, "aligned face preserves the upper-left source quadrant (\(alignedTopLeft))")
+expect(alignedTopRight.0 == 0 && alignedTopRight.1 > 240 && alignedTopRight.2 == 0, "aligned face preserves the upper-right source quadrant (\(alignedTopRight))")
+expect(alignedBottomLeft.0 == 0 && alignedBottomLeft.1 == 0 && alignedBottomLeft.2 > 240, "aligned face preserves the lower-left source quadrant (\(alignedBottomLeft))")
+expect(alignedBottomRight.0 > 240 && alignedBottomRight.1 > 240 && alignedBottomRight.2 == 0, "aligned face preserves the lower-right source quadrant (\(alignedBottomRight))")
 let pasteSource = try solidImage(width: 128, height: 128, red: 1, green: 0, blue: 0)
 let pastePatch = try solidImage(width: 64, height: 64, red: 0, green: 1, blue: 0)
 let pasteCanvas = try RestorePixelCanvas(width: 256, height: 256, source: pasteSource)
