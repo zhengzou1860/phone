@@ -114,6 +114,52 @@ enum RestoreFaceMath {
         return image
     }
 
+    static func amplifiedRestoration(restored: CGImage, aligned: CGImage, strength: Double) throws -> CGImage {
+        guard restored.width == aligned.width, restored.height == aligned.height,
+              strength.isFinite, strength >= 1, strength <= 2 else { throw RestoreError.invalidDimensions }
+        let alignedCanvas = try RestorePixelCanvas(width: aligned.width, height: aligned.height, source: aligned)
+        let restoredCanvas = try RestorePixelCanvas(width: restored.width, height: restored.height, source: restored)
+        let width = restored.width
+        let height = restored.height
+        let bytesPerRow = ((width * 4 + 15) / 16) * 16
+        guard let data = NSMutableData(length: bytesPerRow * height) else {
+            throw RestoreError.fileOperation("无法创建人脸增强图像")
+        }
+        let alignedBytes = alignedCanvas.data.mutableBytes.assumingMemoryBound(to: UInt8.self)
+        let restoredBytes = restoredCanvas.data.mutableBytes.assumingMemoryBound(to: UInt8.self)
+        let outputBytes = data.mutableBytes.assumingMemoryBound(to: UInt8.self)
+        for y in 0..<height {
+            for x in 0..<width {
+                let inputOffset = y * alignedCanvas.bytesPerRow + x * 4
+                let restoredOffset = y * restoredCanvas.bytesPerRow + x * 4
+                let outputOffset = y * bytesPerRow + x * 4
+                for channel in 0..<3 {
+                    let base = Double(alignedBytes[inputOffset + channel])
+                    let delta = Double(restoredBytes[restoredOffset + channel]) - base
+                    outputBytes[outputOffset + channel] = UInt8(max(0, min(255, (base + delta * strength).rounded())))
+                }
+                outputBytes[outputOffset + 3] = 255
+            }
+        }
+        guard let provider = CGDataProvider(data: data as CFData),
+              let image = CGImage(
+                width: width,
+                height: height,
+                bitsPerComponent: 8,
+                bitsPerPixel: 32,
+                bytesPerRow: bytesPerRow,
+                space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGBitmapInfo(rawValue: CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.premultipliedLast.rawValue),
+                provider: provider,
+                decode: nil,
+                shouldInterpolate: false,
+                intent: .defaultIntent
+              ) else {
+            throw RestoreError.fileOperation("无法创建人脸增强图像")
+        }
+        return image
+    }
+
     static func paste(patch: CGImage, transform: RestoreFaceTransform, source: CGImage, canvas: RestorePixelCanvas) {
         guard patch.bitsPerComponent == 8, patch.bitsPerPixel == 32,
               patch.bytesPerRow >= patch.width * 4,
@@ -283,12 +329,15 @@ enum RestoreFaceMath {
             maximumY = max(maximumY, point.y)
         }
         guard maximumX > minimumX, maximumY > minimumY else { throw RestoreError.invalidDimensions }
-        let feather = Double(size) * 18 / 512
-        let chestUnit = Double(size) / 512
-        let startX = max(0, Int(min(minimumX - feather, 170 * chestUnit).rounded(.down)))
-        let endX = min(size, Int(max(maximumX + feather, 390 * chestUnit).rounded(.up)) + 1)
-        let startY = max(0, Int(min(minimumY - feather, 430 * chestUnit).rounded(.down)))
-        let endY = min(size, Int(max(maximumY + feather, 610 * chestUnit).rounded(.up)) + 1)
+        let faceBox = CGRect(x: minimumX, y: minimumY, width: maximumX - minimumX, height: maximumY - minimumY)
+        let expansion = Double(size) * 0.035
+        let feather = Double(size) * 0.028
+        let faceWidth = Double(faceBox.width)
+        let faceHeight = Double(faceBox.height)
+        let startX = max(0, Int(min(minimumX - expansion - feather, Double(faceBox.minX) - faceWidth).rounded(.down)))
+        let endX = min(size, Int(max(maximumX + expansion + feather, Double(faceBox.maxX) + faceWidth).rounded(.up)) + 1)
+        let startY = max(0, Int(min(minimumY - expansion - feather, Double(faceBox.minY) - faceHeight).rounded(.down)))
+        let endY = size
         let bytesPerRow = ((size * 4 + 15) / 16) * 16
         guard let data = NSMutableData(length: bytesPerRow * size) else {
             throw RestoreError.fileOperation("无法创建人脸轮廓蒙版")
@@ -298,8 +347,8 @@ enum RestoreFaceMath {
             for x in startX..<endX {
                 let point = CGPoint(x: Double(x) + 0.5, y: Double(y) + 0.5)
                 let distance = signedPolygonDistance(point, polygon: polygon)
-                let faceAlpha = smoothAlpha(distance, feather: feather)
-                let alpha = max(faceAlpha, chestMaskAlpha(point, size: size))
+                let faceAlpha = smoothAlpha(distance - expansion, feather: feather)
+                let alpha = max(faceAlpha, chestMaskAlpha(point, faceBox: faceBox, size: size))
                 let value = UInt8((alpha * 255).rounded())
                 let offset = y * bytesPerRow + x * 4
                 bytes[offset] = value
@@ -356,13 +405,18 @@ enum RestoreFaceMath {
         return (minimumDistance.squareRoot() * (inside ? -1 : 1))
     }
 
-    private static func chestMaskAlpha(_ point: CGPoint, size: Int) -> Double {
+    private static func chestMaskAlpha(_ point: CGPoint, faceBox: CGRect, size: Int) -> Double {
         let unit = Double(size) / 512
-        let horizontal = ramp(point.x - 170 * unit, length: 50 * unit)
-            * ramp(390 * unit - point.x, length: 50 * unit)
-        let vertical = ramp(point.y - 430 * unit, length: 90 * unit)
-            * ramp(610 * unit - point.y, length: 120 * unit)
-        return horizontal * vertical * 0.22
+        let centerX = Double(faceBox.midX)
+        let faceWidth = Double(faceBox.width)
+        let faceHeight = Double(faceBox.height)
+        let halfWidth = max(faceWidth * 0.82, 90 * unit)
+        let top = Double(faceBox.maxY) - faceHeight * 0.12
+        let horizontal = ramp(Double(point.x) - (centerX - halfWidth), length: faceWidth * 0.20)
+            * ramp((centerX + halfWidth) - Double(point.x), length: faceWidth * 0.20)
+        let vertical = ramp(Double(point.y) - top, length: faceHeight * 0.18)
+            * ramp(Double(size) - 1 - Double(point.y), length: 10 * unit)
+        return horizontal * vertical * 0.68
     }
 
     private static func ramp(_ value: Double, length: Double) -> Double {

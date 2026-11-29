@@ -385,6 +385,12 @@ expect(RestoreFaceMath.featherAlpha(pixelX: 256, pixelY: 1, size: 512) < 1, "fac
 expect(RestoreFaceMath.featherAlpha(pixelX: 256, pixelY: 10, size: 512) < RestoreFaceMath.featherAlpha(pixelX: 256, pixelY: 80, size: 512), "face feather fades continuously toward the forehead")
 let faceMask = try RestoreFaceMath.featherMask(size: 64)
 expect(faceMask.width == 64 && faceMask.height == 64, "face feather mask matches the inference patch dimensions")
+let amplificationBase = try solidImage(width: 8, height: 8, red: 0, green: 0, blue: 0)
+let amplificationModel = try solidImage(width: 8, height: 8, red: 100.0 / 255, green: 50.0 / 255, blue: 25.0 / 255)
+let amplified = try RestoreFaceMath.amplifiedRestoration(restored: amplificationModel, aligned: amplificationBase, strength: 1.35)
+let amplifiedCanvas = try RestorePixelCanvas(width: 8, height: 8, source: amplified)
+let amplifiedPixel = canvasPixel(amplifiedCanvas, x: 4, y: 4)
+expect(amplifiedPixel.0 == 135 && amplifiedPixel.1 == 68 && amplifiedPixel.2 == 34, "restoration strength amplifies the GFPGAN detail delta without shifting geometry (\(amplifiedPixel))")
 let contourTransform = RestoreFaceTransform(
     matrix: CGAffineTransform(a: 2, b: 0, c: 0, d: 2, tx: 8, ty: 12),
     scale: 2
@@ -410,8 +416,10 @@ let restoredContourCenterAlpha = maskAlpha(restoredContourMask, x: 20, y: 20)
 expect(restoredContourCenterAlpha >= 230, "restored-output contour mask stays in the GFPGAN output coordinate space (\(restoredContourCenterAlpha))")
 let chestContour = faceContour.map { CGPoint(x: $0.x, y: $0.y * 0.7) }
 let chestMask = try RestoreFaceMath.contourMask(size: 128, contour: chestContour, transform: contourTransform)
-let chestAlpha = maskAlpha(chestMask, x: 60, y: 127)
-expect(chestAlpha > 40 && chestAlpha < 65, "face contour keeps the upper-chest extension subtle")
+let chestAlpha = maskAlpha(chestMask, x: 60, y: 120)
+let chestBottomAlpha = maskAlpha(chestMask, x: 60, y: 126)
+expect(chestAlpha > 150, "face contour mask extends strongly through the neck and upper chest (\(chestAlpha))")
+expect(chestBottomAlpha < chestAlpha, "expanded chest mask still fades at the crop boundary")
 let encodedModelID = try JSONEncoder().encode(RestoreModelID.realESRGAN)
 let decodedModelID = try JSONDecoder().decode(RestoreModelID.self, from: encodedModelID)
 expect(decodedModelID == .realESRGAN, "selected super-resolution model survives Codable settings round trips")

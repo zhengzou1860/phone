@@ -11,6 +11,7 @@ enum RestoreFaceRestorationRunner {
     }
 
     static let maximumFaces = 8
+    private static let restorationStrength = 1.35
     private static let minimumAvailableMemory: UInt64 = 896 * 1024 * 1024
 
     static func restore(
@@ -72,15 +73,25 @@ enum RestoreFaceRestorationRunner {
                 format: "GFPGAN 输出变化：平均 RGB 差 %.2f/255，变化 %d 个像素",
                 modelDifference.mean, modelDifference.changedPixels
             ))
+            let enhanced = try RestoreFaceMath.amplifiedRestoration(
+                restored: restored,
+                aligned: aligned,
+                strength: restorationStrength
+            )
+            let enhancedDifference = try imageDifference(aligned, enhanced)
+            RestoreJournal.line(String(
+                format: "GFPGAN 增强融合：强度 %.2f，平均 RGB 差 %.2f/255，变化 %d 个像素",
+                restorationStrength, enhancedDifference.mean, enhancedDifference.changedPixels
+            ))
             let restoredObservations: [VNFaceObservation]
             do {
-                restoredObservations = try detectedObservations(in: restored)
+                restoredObservations = try detectedObservations(in: enhanced)
             } catch {
                 RestoreJournal.line("人脸补全：跳过第 \(index + 1) 张脸，修复输出 landmarks 检测失败 · \(error.localizedDescription)")
                 continue
             }
             guard let restoredObservation = restoredObservations.first,
-                  let restoredFive = fivePoints(for: restoredObservation, imageSize: CGSize(width: restored.width, height: restored.height)) else {
+                  let restoredFive = fivePoints(for: restoredObservation, imageSize: CGSize(width: enhanced.width, height: enhanced.height)) else {
                 RestoreJournal.line("人脸补全：跳过第 \(index + 1) 张脸，修复输出五官 landmarks 不完整")
                 continue
             }
@@ -118,14 +129,14 @@ enum RestoreFaceRestorationRunner {
             if let contour = landmarkPoints(
                 restoredObservation.landmarks?.faceContour,
                 observation: restoredObservation,
-                imageSize: CGSize(width: restored.width, height: restored.height)
+                imageSize: CGSize(width: enhanced.width, height: enhanced.height)
             ), !contour.isEmpty {
                 mask = try RestoreFaceMath.contourMask(
                     size: spec.tileSize,
                     contour: contour,
                     transform: RestoreFaceTransform(matrix: .identity, scale: 1)
                 )
-                RestoreJournal.line("人脸遮罩：使用 GFPGAN 输出人脸轮廓")
+                RestoreJournal.line("人脸遮罩：使用 GFPGAN 输出轮廓，扩展至颈部和胸口")
             } else if let contour = landmarkPoints(
                 observation.landmarks?.faceContour,
                 observation: observation,
@@ -139,12 +150,12 @@ enum RestoreFaceRestorationRunner {
                         scale: 1 / pasteTransform.scale
                     )
                 )
-                RestoreJournal.line("人脸遮罩：输出轮廓不可用，使用原图轮廓映射")
+                RestoreJournal.line("人脸遮罩：输出轮廓不可用，使用扩展后的原图轮廓")
             } else {
                 mask = try RestoreFaceMath.featherMask(size: spec.tileSize)
                 RestoreJournal.line("人脸遮罩：输出与原图轮廓均不可用，使用羽化遮罩")
             }
-            guard let patch = maskedPatch(image: restored, mask: mask) else {
+            guard let patch = maskedPatch(image: enhanced, mask: mask) else {
                 throw RestoreError.inferenceFailed("无法生成人脸融合图像")
             }
             guard let before = canvas.data.mutableCopy() as? NSMutableData else {
@@ -260,9 +271,10 @@ enum RestoreFaceRestorationRunner {
             space: CGColorSpaceCreateDeviceRGB(),
             bitmapInfo: CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.premultipliedLast.rawValue
         ) else { return nil }
-        context.draw(image, in: CGRect(x: 0, y: 0, width: image.width, height: image.height))
+        let rect = CGRect(x: 0, y: 0, width: image.width, height: image.height)
+        context.draw(image, in: rect)
         context.setBlendMode(.destinationIn)
-        context.draw(mask, in: CGRect(x: 0, y: 0, width: mask.width, height: mask.height))
+        context.draw(mask, in: rect)
         return context.makeImage()
     }
 
