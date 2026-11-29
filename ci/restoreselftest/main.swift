@@ -63,8 +63,8 @@ func canvasPixel(_ canvas: RestorePixelCanvas, x: Int, y: Int) -> (UInt8, UInt8,
 }
 
 func maskAlpha(_ image: CGImage, x: Int, y: Int) -> UInt8 {
-    guard let data = image.dataProvider?.data as Data? else { return 0 }
-    let bytes = (data as NSData).bytes.assumingMemoryBound(to: UInt8.self)
+    let provider = image.dataProvider!
+    let bytes = (provider.data! as NSData).bytes.assumingMemoryBound(to: UInt8.self)
     return bytes[y * image.bytesPerRow + x * 4 + 3]
 }
 
@@ -370,7 +370,8 @@ let faceContour = [
     CGPoint(x: 30, y: 30), CGPoint(x: 10, y: 30)
 ]
 let contourMask = try RestoreFaceMath.contourMask(size: 128, contour: faceContour, transform: contourTransform)
-expect(maskAlpha(contourMask, x: 48, y: 48) == 255, "face contour keeps the aligned facial interior opaque")
+let contourCenterAlpha = maskAlpha(contourMask, x: 48, y: 48)
+expect(contourCenterAlpha == 255, "face contour keeps the aligned facial interior opaque (\(contourCenterAlpha))")
 expect(maskAlpha(contourMask, x: 110, y: 110) == 0, "face contour excludes forehead and background outside the transformed polygon")
 let contourOutsideEdge = maskAlpha(contourMask, x: 24, y: 48)
 expect(contourOutsideEdge > 0 && contourOutsideEdge < 255, "face contour fades inward outside its transformed edge")
