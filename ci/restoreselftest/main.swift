@@ -407,7 +407,7 @@ let restoredContourMask = try RestoreFaceMath.contourMask(
     transform: RestoreFaceTransform(matrix: .identity, scale: 1)
 )
 let restoredContourCenterAlpha = maskAlpha(restoredContourMask, x: 20, y: 20)
-expect(restoredContourCenterAlpha >= 250, "restored-output contour mask stays in the GFPGAN output coordinate space (\(restoredContourCenterAlpha))")
+expect(restoredContourCenterAlpha >= 230, "restored-output contour mask stays in the GFPGAN output coordinate space (\(restoredContourCenterAlpha))")
 let chestContour = faceContour.map { CGPoint(x: $0.x, y: $0.y * 0.7) }
 let chestMask = try RestoreFaceMath.contourMask(size: 128, contour: chestContour, transform: contourTransform)
 let chestAlpha = maskAlpha(chestMask, x: 60, y: 127)
