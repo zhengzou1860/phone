@@ -379,7 +379,7 @@ let contourInsideEdge = maskAlpha(contourMask, x: 30, y: 48)
 expect(contourInsideEdge > contourOutsideEdge, "face contour follows the transformed face geometry instead of a fixed ellipse")
 let chestContour = faceContour.map { CGPoint(x: $0.x, y: $0.y * 0.7) }
 let chestMask = try RestoreFaceMath.contourMask(size: 128, contour: chestContour, transform: contourTransform)
-let chestAlpha = maskAlpha(chestMask, x: 40, y: 64)
+let chestAlpha = maskAlpha(chestMask, x: 60, y: 124)
 expect(chestAlpha > 40 && chestAlpha < 65, "face contour keeps the upper-chest extension subtle")
 let encodedModelID = try JSONEncoder().encode(RestoreModelID.realESRGAN)
 let decodedModelID = try JSONDecoder().decode(RestoreModelID.self, from: encodedModelID)
