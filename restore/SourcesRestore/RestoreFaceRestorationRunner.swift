@@ -49,6 +49,13 @@ enum RestoreFaceRestorationRunner {
                 RestoreJournal.line("人脸补全：跳过五官 landmarks 不完整的脸 \(index + 1)")
                 continue
             }
+            RestoreJournal.line(String(
+                format: "人脸对齐：缩放 %.3f，旋转 %.1f°，平移 (%.1f, %.1f)",
+                transform.scale,
+                atan2(transform.matrix.b, transform.matrix.a) * 180 / Double.pi,
+                transform.matrix.tx,
+                transform.matrix.ty
+            ))
             guard let aligned = try? RestoreFaceMath.alignedImage(source: source, transform: transform, size: spec.tileSize) else {
                 throw RestoreError.inferenceFailed("无法对齐人脸")
             }

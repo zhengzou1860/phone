@@ -61,10 +61,11 @@ enum RestoreFaceMath {
         )
     }
 
-    static func imagePoint(_ normalized: CGPoint, faceBox: CGRect, imageSize: CGSize) -> CGPoint {
+    static func imagePoint(_ normalized: CGPoint, faceBox _: CGRect, imageSize: CGSize) -> CGPoint {
+        // Vision landmark points are normalized to the full image, not the face box.
         CGPoint(
-            x: (faceBox.minX + normalized.x * faceBox.width) * imageSize.width,
-            y: (1 - (faceBox.minY + normalized.y * faceBox.height)) * imageSize.height
+            x: normalized.x * imageSize.width,
+            y: (1 - normalized.y) * imageSize.height
         )
     }
 
@@ -213,13 +214,19 @@ enum RestoreFaceMath {
         guard size > 0 else { return 0 }
         let centerX = Double(size - 1) / 2
         let centerY = Double(size - 1) * 0.55
-        let normalizedX = (Double(pixelX) - centerX) / (Double(size) * 0.37)
-        let normalizedY = (Double(pixelY) - centerY) / (Double(size) * 0.48)
+        let normalizedX = (Double(pixelX) - centerX) / (Double(size) * 0.46)
+        let normalizedY = (Double(pixelY) - centerY) / (Double(size) * 0.72)
         let radius = (normalizedX * normalizedX + normalizedY * normalizedY).squareRoot()
         guard radius < 1 else { return 0 }
-        guard radius > 0.82 else { return 1 }
-        let value = (1 - radius) / 0.18
-        return value * value * (3 - 2 * value)
+        let value = radius > 0.72 ? (1 - radius) / 0.28 : 1
+        let edge = min(
+            Double(pixelX) / (Double(size) * 0.06),
+            Double(size - 1 - pixelX) / (Double(size) * 0.06),
+            Double(pixelY) / (Double(size) * 0.06),
+            Double(size - 1 - pixelY) / (Double(size) * 0.06)
+        )
+        let edgeValue = max(0, min(1, edge))
+        return value * value * (3 - 2 * value) * edgeValue * edgeValue * (3 - 2 * edgeValue)
     }
 
     static func featherMask(size: Int) throws -> CGImage {

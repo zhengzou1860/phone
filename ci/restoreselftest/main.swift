@@ -273,7 +273,9 @@ let faceSources = faceSpec.artifacts[0].downloadURLs
 expect(faceSources.count == 3 && faceSources[0].contains("gh-proxy.com/") && faceSources[1].contains("ghfast.top/") && faceSources[2].contains("github.com/"), "GFPGAN prefers accelerated mirrors and keeps the official fallback")
 expect(faceSources.allSatisfy { $0.hasSuffix("/gfpgan-mlprogram.zip") }, "GFPGAN mirrors serve the same pinned precompiled package")
 let landmarkCenter = RestoreFaceMath.imagePoint(CGPoint(x: 0.5, y: 0.5), faceBox: CGRect(x: 0.25, y: 0.25, width: 0.5, height: 0.5), imageSize: CGSize(width: 1000, height: 800))
-expect(abs(landmarkCenter.x - 500) < 0.0001 && abs(landmarkCenter.y - 400) < 0.0001, "Vision landmarks map from the face box into upper-left image coordinates")
+expect(abs(landmarkCenter.x - 500) < 0.0001 && abs(landmarkCenter.y - 400) < 0.0001, "Vision landmarks map into upper-left image coordinates")
+let landmarkOffset = RestoreFaceMath.imagePoint(CGPoint(x: 0.6, y: 0.7), faceBox: CGRect(x: 0.25, y: 0.25, width: 0.5, height: 0.5), imageSize: CGSize(width: 1000, height: 800))
+expect(abs(landmarkOffset.x - 600) < 0.0001 && abs(landmarkOffset.y - 240) < 0.0001, "Vision landmark offsets are not rescaled by the face bounding box")
 let identityFace = RestoreFaceMath.similarityTransform(from: RestoreFaceMath.template)!
 expect(abs(identityFace.matrix.a - 1) < 0.000001 && abs(identityFace.matrix.d - 1) < 0.000001 && abs(identityFace.matrix.tx) < 0.000001 && abs(identityFace.matrix.ty) < 0.000001, "face alignment identity transform preserves the 512px template")
 let scaledFaceSource = RestoreFaceMath.template.map { CGPoint(x: $0.x * 0.4 + 300, y: $0.y * 0.4 - 80) }
@@ -348,6 +350,8 @@ expect(identityBottomRight.0 > 240 && identityBottomRight.1 > 240 && identityBot
 expect(identityOutside == identityOutsideBefore, "identity face patch leaves the lower image area unchanged (before=\(identityOutsideBefore), after=\(identityOutside))")
 expect(RestoreFaceMath.featherAlpha(pixelX: 256, pixelY: 281, size: 512) == 1, "face feather keeps the central facial area fully opaque")
 expect(RestoreFaceMath.featherAlpha(pixelX: 0, pixelY: 0, size: 512) == 0, "face feather leaves the aligned crop border transparent")
+expect(RestoreFaceMath.featherAlpha(pixelX: 256, pixelY: 470, size: 512) == 1, "face feather covers the upper chest below the chin")
+expect(RestoreFaceMath.featherAlpha(pixelX: 256, pixelY: 1, size: 512) < 1, "face feather fades at the aligned crop border")
 expect(RestoreFaceMath.featherAlpha(pixelX: 256, pixelY: 70, size: 512) < RestoreFaceMath.featherAlpha(pixelX: 256, pixelY: 200, size: 512), "face feather fades continuously toward the forehead")
 let faceMask = try RestoreFaceMath.featherMask(size: 64)
 expect(faceMask.width == 64 && faceMask.height == 64, "face feather mask matches the inference patch dimensions")
