@@ -47,12 +47,59 @@ struct RestoreMath {
             : (displayHeight, displayWidth)
     }
 
+    /// 苹果视频超分只接受设备声明的倍率档位，例如 iPhone 11 仅提供 4×。
+    static func nativeVideoScaleFactor(requested: Int, supported: [Int]) -> Int? {
+        let usable = supported.filter { $0 >= 2 }.sorted()
+        guard !usable.isEmpty else { return nil }
+        if let exact = usable.first(where: { $0 == requested }) { return exact }
+        if let larger = usable.first(where: { $0 > requested }) { return larger }
+        return usable.last
+    }
+
+    /// 按倍率倒推处理分辨率，保证超分结果不超过 `maxNativeOutputLongEdge`。
+    static func nativeVideoProcessingSize(
+        width: Int,
+        height: Int,
+        scaleFactor: Int,
+        maxNativeOutputLongEdge: Int
+    ) -> (width: Int, height: Int) {
+        let base = nativeVideoProcessingSize(width: width, height: height)
+        let factor = max(1, scaleFactor)
+        let limit = max(2, maxNativeOutputLongEdge / factor)
+        let longEdge = max(base.width, base.height)
+        guard longEdge > limit else { return base }
+        let ratio = Double(limit) / Double(longEdge)
+        let scaledWidth = Double(base.width) * ratio
+        let scaledHeight = Double(base.height) * ratio
+        let displayWidth = max(2, Int((scaledWidth / 2).rounded()) * 2)
+        let displayHeight = max(2, Int((scaledHeight / 2).rounded()) * 2)
+        return displayWidth >= displayHeight
+            ? (displayWidth, displayHeight)
+            : (displayHeight, displayWidth)
+    }
+
     static func videoFaceRequiredMemoryBytes(sourceWidth: Int, sourceHeight: Int, outputWidth: Int, outputHeight: Int) -> UInt64 {
         let input = nativeVideoProcessingSize(width: sourceWidth, height: sourceHeight)
-        let nativeOutputWidth = input.width * 2
-        let nativeOutputHeight = input.height * 2
+        return videoFaceRequiredMemoryBytes(
+            inputWidth: input.width,
+            inputHeight: input.height,
+            nativeOutputWidth: input.width * 2,
+            nativeOutputHeight: input.height * 2,
+            outputWidth: outputWidth,
+            outputHeight: outputHeight
+        )
+    }
+
+    static func videoFaceRequiredMemoryBytes(
+        inputWidth: Int,
+        inputHeight: Int,
+        nativeOutputWidth: Int,
+        nativeOutputHeight: Int,
+        outputWidth: Int,
+        outputHeight: Int
+    ) -> UInt64 {
         let reserve: UInt64 = 896 * 1024 * 1024
-        let inputBytes = alignedRGBAStride(width: input.width, height: input.height)
+        let inputBytes = alignedRGBAStride(width: inputWidth, height: inputHeight)
         let nativeBytes = alignedRGBAStride(width: nativeOutputWidth, height: nativeOutputHeight)
         let outputBytes = alignedRGBAStride(width: max(0, outputWidth), height: max(0, outputHeight))
         let nativeTotal = nativeBytes > UInt64.max / 3 ? UInt64.max : nativeBytes * 3

@@ -120,6 +120,23 @@ expect(videoFaceMemory == 1_038_020_096, "video GFPGAN memory reserve includes m
 expect(RestoreMath.videoFaceMemoryIsSufficient(availableBytes: videoFaceMemory, sourceWidth: 3840, sourceHeight: 2160, outputWidth: 3840, outputHeight: 2160), "video GFPGAN accepts the exact memory reserve boundary")
 expect(!RestoreMath.videoFaceMemoryIsSufficient(availableBytes: videoFaceMemory - 1, sourceWidth: 3840, sourceHeight: 2160, outputWidth: 3840, outputHeight: 2160), "video GFPGAN rejects one byte below the memory reserve")
 expect(RestoreMath.videoFaceRequiredMemoryBytes(sourceWidth: 1, sourceHeight: 1, outputWidth: Int.max, outputHeight: Int.max) == UInt64.max, "video GFPGAN memory estimate saturates instead of overflowing")
+expect(RestoreMath.nativeVideoScaleFactor(requested: 2, supported: [4]) == 4, "video super-resolution follows the device-only 4x tier instead of the requested 2x")
+expect(RestoreMath.nativeVideoScaleFactor(requested: 2, supported: [4, 2]) == 2, "video super-resolution keeps 2x when the device offers it")
+expect(RestoreMath.nativeVideoScaleFactor(requested: 4, supported: [2]) == 2, "video super-resolution falls back to the largest usable tier below the request")
+expect(RestoreMath.nativeVideoScaleFactor(requested: 2, supported: []) == nil, "video super-resolution reports no usable tier when the device lists none")
+let fourXVideoInput = RestoreMath.nativeVideoProcessingSize(width: 1080, height: 1920, scaleFactor: 4, maxNativeOutputLongEdge: 2560)
+expect(fourXVideoInput.width == 640 && fourXVideoInput.height == 360, "4x video super-resolution shrinks the input so the native frame stays inside the output cap")
+let uncappedVideoInput = RestoreMath.nativeVideoProcessingSize(width: 1080, height: 1920, scaleFactor: 2, maxNativeOutputLongEdge: 4096)
+expect(uncappedVideoInput.width == 1080 && uncappedVideoInput.height == 608, "a generous output cap keeps the bounded native input unchanged")
+let fourXVideoMemory = RestoreMath.videoFaceRequiredMemoryBytes(
+    inputWidth: 640,
+    inputHeight: 360,
+    nativeOutputWidth: 2560,
+    nativeOutputHeight: 1440,
+    outputWidth: 2160,
+    outputHeight: 3840
+)
+expect(fourXVideoMemory == 1_018_781_696, "4x video GFPGAN memory reserve uses the probed native frame (\(fourXVideoMemory) bytes)")
 
 func expectPreflightError(_ body: () throws -> Void, _ message: String) {
     do {

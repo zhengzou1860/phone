@@ -400,7 +400,7 @@ struct RestoreEditorView: View {
                     Label("视频人脸补全（实验）", systemImage: "exclamationmark.triangle.fill")
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(.orange)
-                    Text("每帧独立运行 GFPGAN，明显更慢，五官细节可能在帧间轻微闪烁；内存不足或推理失败时自动保留普通视频超分。")
+                    Text("每帧独立运行 GFPGAN，明显更慢，五官细节可能在帧间轻微闪烁；内存不足或推理失败时自动保留普通视频处理。")
                         .font(.caption2)
                         .foregroundStyle(RestoreTheme.secondary)
                 }
@@ -408,7 +408,7 @@ struct RestoreEditorView: View {
                     VStack(alignment: .leading, spacing: 3) {
                         Label(media.kind == .video ? "启用视频人脸补全" : "人脸细节补全", systemImage: "face.smiling")
                         Text(media.kind == .video
-                             ? "在苹果 AI 超分后逐帧补全眼睛、皮肤和五官颗粒，仅用于苹果 AI 视频模式。"
+                             ? "逐帧补全眼睛、皮肤和五官颗粒；设备支持时用苹果 AI 超分，不支持时改用内置放大再补人脸。"
                              : "识别人脸并对齐，补全眼睛、皮肤和五官颗粒；羽化贴回，不改动背景。")
                             .font(.caption2)
                             .foregroundStyle(RestoreTheme.secondary)

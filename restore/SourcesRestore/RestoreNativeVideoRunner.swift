@@ -8,13 +8,16 @@ import VideoToolbox
 
 @available(iOS 26.0, *)
 enum RestoreNativeVideoRunner {
-    private static let scaleFactor = 2
+    private static let requestedScaleFactor = 2
 
     static func restore(
         from url: URL,
         outputWidth: Int,
         outputHeight: Int,
         faceModelURL: URL? = nil,
+        denoise: Double = 0,
+        sharpen: Double = 0,
+        color: Double = 0,
         progress: @escaping @Sendable (Double, String) async -> Void,
         onStarted: @escaping @Sendable (@escaping @Sendable () -> Void) async -> Void
     ) async throws -> URL {
@@ -26,6 +29,9 @@ enum RestoreNativeVideoRunner {
                     outputWidth: outputWidth,
                     outputHeight: outputHeight,
                     faceModelURL: faceModelURL,
+                    denoise: denoise,
+                    sharpen: sharpen,
+                    color: color,
                     progress: progress,
                     onStarted: onStarted,
                     state: state
@@ -48,6 +54,9 @@ enum RestoreNativeVideoRunner {
         outputWidth: Int,
         outputHeight: Int,
         faceModelURL: URL?,
+        denoise: Double,
+        sharpen: Double,
+        color: Double,
         progress: @escaping @Sendable (Double, String) async -> Void,
         onStarted: @escaping @Sendable (@escaping @Sendable () -> Void) async -> Void,
         state: CancellationState
@@ -84,30 +93,25 @@ enum RestoreNativeVideoRunner {
             try state.checkCancellation()
             throw exportError("无法读取视频或音频轨道", error)
         }
-        let inputSize = RestoreMath.nativeVideoProcessingSize(width: geometry.width, height: geometry.height)
+        let probing = makePlan(sourceWidth: geometry.width, sourceHeight: geometry.height)
+        let outputSize = CGSize(width: outputWidth, height: outputHeight)
+        guard probing.plan != nil || faceModelURL != nil else {
+            throw RestoreError.inferenceFailed("当前设备不支持苹果视频超分：\(probing.notes.joined(separator: "，"))")
+        }
+        let configuration = probing.plan?.configuration
+        let rotatesInputForProcessing = configuration != nil && geometry.height > geometry.width
+        let inputSize = probing.plan.map { (width: $0.inputWidth, height: $0.inputHeight) }
+            ?? RestoreMath.evenSize(width: geometry.width, height: geometry.height)
         let inputWidth = inputSize.width
         let inputHeight = inputSize.height
-        let rotatesInputForProcessing = geometry.height > geometry.width
-        let outputSize = CGSize(width: outputWidth, height: outputHeight)
-
-        guard VTSuperResolutionScalerConfiguration.isSupported,
-              VTSuperResolutionScalerConfiguration.supportedScaleFactors.contains(scaleFactor),
-              let configuration = VTSuperResolutionScalerConfiguration(
-                frameWidth: inputWidth,
-                frameHeight: inputHeight,
-                scaleFactor: scaleFactor,
-                inputType: .video,
-                usePrecomputedFlow: false,
-                qualityPrioritization: .normal,
-                revision: VTSuperResolutionScalerConfiguration.defaultRevision
-              ),
-              !configuration.supportedPixelFormats.isEmpty else {
-            throw RestoreError.inferenceFailed("当前设备不支持 \(inputWidth)×\(inputHeight) 的苹果视频超分")
+        let nativeScale = max(1, probing.plan?.scaleFactor ?? 1)
+        let sourceFormat = configuration.map { preferredPixelFormat($0.supportedPixelFormats) }
+            ?? kCVPixelFormatType_32BGRA
+        let destinationFormat = sourceFormat
+        if let configuration {
+            try await prepare(configuration, progress: progress)
+            try state.checkCancellation()
         }
-        let sourceFormat = preferredPixelFormat(configuration.supportedPixelFormats)
-        let destinationFormat = preferredPixelFormat(configuration.supportedPixelFormats)
-        try await prepare(configuration, progress: progress)
-        try state.checkCancellation()
 
         let outputURL = FileManager.default.temporaryDirectory.appendingPathComponent(
             RestoreMath.timestampName(prefix: "native_video_\(UUID().uuidString.prefix(8))", ext: "mov")
@@ -182,10 +186,10 @@ enum RestoreNativeVideoRunner {
         await onStarted { state.cancel() }
         try state.checkCancellation()
 
-        let processor = VTFrameProcessor()
+        let processor: VTFrameProcessor? = configuration == nil ? nil : VTFrameProcessor()
         var sessionStarted = false
         defer {
-            if sessionStarted { processor.endSession() }
+            if sessionStarted { processor?.endSession() }
             reader.cancelReading()
             if !completed { writer.cancelWriting() }
         }
@@ -195,23 +199,29 @@ enum RestoreNativeVideoRunner {
         } catch {
             throw exportError("无法开始写入视频", error)
         }
-        do {
-            try processor.startSession(configuration: configuration)
-            sessionStarted = true
-        } catch {
-            throw inferenceError("苹果视频超分会话启动失败", error)
+        if let configuration, let processor {
+            do {
+                try processor.startSession(configuration: configuration)
+                sessionStarted = true
+            } catch {
+                throw inferenceError("苹果视频超分会话启动失败", error)
+            }
         }
         guard reader.startReading() else {
             throw exportError("无法开始读取视频", reader.error)
         }
         RestoreJournal.line(
-            "系统 AI 视频超分：原片 \(geometry.width)×\(geometry.height)，原生输入 \(inputWidth)×\(inputHeight)\(rotatesInputForProcessing ? "（旋转处理）" : "")，输出 \(outputWidth)×\(outputHeight)，音频 \(audioOutput == nil ? "无" : "透传")"
+            configuration == nil
+                ? "苹果视频超分不可用（\(probing.notes.joined(separator: "，"))），改用内置增强逐帧处理：原片 \(geometry.width)×\(geometry.height)，输出 \(outputWidth)×\(outputHeight)，音频 \(audioOutput == nil ? "无" : "透传")"
+                : "系统 AI 视频超分：原片 \(geometry.width)×\(geometry.height)，原生输入 \(inputWidth)×\(inputHeight)·\(nativeScale)×\(rotatesInputForProcessing ? "（旋转处理）" : "")，输出 \(outputWidth)×\(outputHeight)，音频 \(audioOutput == nil ? "无" : "透传")"
         )
         var facePipeline: (session: RestoreFaceRestorationRunner.Session, spec: RestoreModelSpec)?
         if let faceModelURL, let faceSpec = RestoreModelCatalog.spec(for: .gfpgan) {
             let requiredMemory = RestoreMath.videoFaceRequiredMemoryBytes(
-                sourceWidth: geometry.width,
-                sourceHeight: geometry.height,
+                inputWidth: inputWidth,
+                inputHeight: inputHeight,
+                nativeOutputWidth: configuration == nil ? inputWidth : inputWidth * nativeScale,
+                nativeOutputHeight: configuration == nil ? inputHeight : inputHeight * nativeScale,
                 outputWidth: outputWidth,
                 outputHeight: outputHeight
             )
@@ -225,13 +235,18 @@ enum RestoreNativeVideoRunner {
                     RestoreJournal.line("视频人脸补全：GFPGAN 已加载，每帧独立检测；融合强度 1.00")
                 } catch {
                     try state.checkCancellation()
-                    RestoreJournal.line("视频人脸补全模型不可用，继续普通视频超分：\(RestoreInferenceCore.diagnostic(for: error))")
+                    RestoreJournal.line("视频人脸补全模型不可用，继续普通视频处理：\(RestoreInferenceCore.diagnostic(for: error))")
                 }
             } else {
-                RestoreJournal.line("视频人脸补全内存不足，继续普通视频超分")
+                RestoreJournal.line("视频人脸补全内存不足，继续普通视频处理")
             }
         }
-        await progress(0.08, facePipeline == nil ? "苹果 AI 视频超分已启动" : "苹果 AI 视频超分与人脸补全已启动")
+        await progress(
+            0.08,
+            facePipeline == nil
+                ? (configuration == nil ? "内置视频增强已启动" : "苹果 AI 视频超分已启动")
+                : (configuration == nil ? "内置视频增强与人脸补全已启动" : "苹果 AI 视频超分与人脸补全已启动")
+        )
 
         let context = CIContext(options: [.cacheIntermediates: false])
         let estimatedFrameCount = max(0, geometry.duration) * frameRate
@@ -249,32 +264,59 @@ enum RestoreNativeVideoRunner {
             try state.checkCancellation()
             if let sampleBuffer = videoOutput.copyNextSampleBuffer() {
                 let presentationTimeStamp = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
-                let inputBuffer = try nativeInputBuffer(
+                let normalized = try normalizedImage(
                     from: sampleBuffer,
-                    width: inputWidth,
-                    height: inputHeight,
                     geometry: geometry,
                     preferredTransform: preferredTransform,
-                    rotatesInputForProcessing: rotatesInputForProcessing,
-                    format: sourceFormat,
-                    attributes: configuration.sourcePixelBufferAttributes,
-                    context: context
+                    rotatesInputForProcessing: rotatesInputForProcessing
                 )
-                let result = try await process(
-                    processor: processor,
-                    configuration: configuration,
-                    input: inputBuffer,
-                    presentationTimeStamp: presentationTimeStamp,
-                    previousFrame: previousFrame,
-                    previousOutputFrame: previousOutputFrame,
-                    destinationFormat: destinationFormat,
-                    state: state
-                )
+                let nativeOutput: CVPixelBuffer
+                var sourceFrame: VTFrameProcessorFrame?
+                var outputFrame: VTFrameProcessorFrame?
+                if let configuration, let processor {
+                    let inputBuffer = try renderedBuffer(
+                        aspectFit(normalized, in: CGSize(width: inputWidth, height: inputHeight)),
+                        width: inputWidth,
+                        height: inputHeight,
+                        format: sourceFormat,
+                        attributes: configuration.sourcePixelBufferAttributes,
+                        context: context
+                    )
+                    let result = try await process(
+                        processor: processor,
+                        configuration: configuration,
+                        scaleFactor: nativeScale,
+                        input: inputBuffer,
+                        presentationTimeStamp: presentationTimeStamp,
+                        previousFrame: previousFrame,
+                        previousOutputFrame: previousOutputFrame,
+                        destinationFormat: destinationFormat,
+                        state: state
+                    )
+                    nativeOutput = result.output
+                    sourceFrame = result.sourceFrame
+                    outputFrame = result.outputFrame
+                } else {
+                    let enhanced = RestoreEngine.enhance(
+                        aspectFit(normalized, in: CGSize(width: inputWidth, height: inputHeight)),
+                        denoise: denoise,
+                        sharpen: sharpen,
+                        color: color
+                    )
+                    nativeOutput = try renderedBuffer(
+                        enhanced,
+                        width: inputWidth,
+                        height: inputHeight,
+                        format: kCVPixelFormatType_32BGRA,
+                        attributes: nil,
+                        context: context
+                    )
+                }
                 var faceRestoredImage: CGImage?
                 if let activeFacePipeline = facePipeline {
                     do {
                         let nativeImage = try image(
-                            from: result.output,
+                            from: nativeOutput,
                             rotatesInputForProcessing: rotatesInputForProcessing,
                             context: context
                         )
@@ -293,11 +335,11 @@ enum RestoreNativeVideoRunner {
                     } catch {
                         try state.checkCancellation()
                         facePipeline = nil
-                        RestoreJournal.line("视频人脸补全在第 \(processedFrames + 1) 帧失败，后续保留苹果超分结果：\(RestoreInferenceCore.diagnostic(for: error))")
+                        RestoreJournal.line("视频人脸补全在第 \(processedFrames + 1) 帧失败，后续保留超分结果：\(RestoreInferenceCore.diagnostic(for: error))")
                     }
                 }
                 let writerSample = try writerSampleBuffer(
-                    from: result.output,
+                    from: nativeOutput,
                     faceRestoredImage: faceRestoredImage,
                     rotatesInputForProcessing: rotatesInputForProcessing,
                     source: sampleBuffer,
@@ -313,11 +355,14 @@ enum RestoreNativeVideoRunner {
                     state: state,
                     pending: &pendingAudio
                 )
-                previousFrame = result.sourceFrame
-                previousOutputFrame = result.outputFrame
+                previousFrame = sourceFrame
+                previousOutputFrame = outputFrame
                 processedFrames += 1
                 let value = min(0.98, 0.08 + Double(processedFrames) / Double(estimatedFrames) * 0.90)
-                let detail = faceRestoredFrames > 0 ? "苹果 AI 超分 · 人脸补全 \(processedFrames)/\(estimatedFrames) 帧" : "苹果 AI 超分 \(processedFrames)/\(estimatedFrames) 帧"
+                let stage = configuration == nil ? "内置增强" : "苹果 AI 超分"
+                let detail = faceRestoredFrames > 0
+                    ? "\(stage) · 人脸补全 \(processedFrames)/\(estimatedFrames) 帧"
+                    : "\(stage) \(processedFrames)/\(estimatedFrames) 帧"
                 await progress(value, detail)
             } else {
                 try await appendAudio(
@@ -357,7 +402,11 @@ enum RestoreNativeVideoRunner {
             throw RestoreError.exportFailed("没有解码到可处理的视频帧")
         }
         if faceRestoredFrames > 0 {
-            RestoreJournal.line("视频人脸补全：完成 \(faceRestoredFrames)/\(processedFrames) 帧；光流始终使用未经人脸修改的超分输出")
+            RestoreJournal.line(
+                configuration == nil
+                    ? "视频人脸补全：完成 \(faceRestoredFrames)/\(processedFrames) 帧（内置增强）"
+                    : "视频人脸补全：完成 \(faceRestoredFrames)/\(processedFrames) 帧；光流始终使用未经人脸修改的超分输出"
+            )
         }
         facePipeline = nil
         videoInput.markAsFinished()
@@ -372,6 +421,63 @@ enum RestoreNativeVideoRunner {
         try state.checkCancellation()
         completed = true
         return outputURL
+    }
+
+    private struct Plan {
+        let scaleFactor: Int
+        let inputWidth: Int
+        let inputHeight: Int
+        let configuration: VTSuperResolutionScalerConfiguration
+    }
+
+    /// 逐档试探：先按设备支持的倍率，再从大到小试处理分辨率，取第一个能建出来的配置。
+    private static func makePlan(sourceWidth: Int, sourceHeight: Int) -> (plan: Plan?, notes: [String]) {
+        guard VTSuperResolutionScalerConfiguration.isSupported else {
+            return (nil, ["设备未声明支持苹果超分"])
+        }
+        let supported = Array(VTSuperResolutionScalerConfiguration.supportedScaleFactors).sorted()
+        guard let scaleFactor = RestoreMath.nativeVideoScaleFactor(
+            requested: requestedScaleFactor,
+            supported: supported
+        ) else {
+            return (nil, ["设备倍率 \(supported) 里没有可用档"])
+        }
+        var notes: [String] = []
+        if scaleFactor != requestedScaleFactor {
+            notes.append("设备只支持倍率 \(supported)，改用 \(scaleFactor)×")
+        }
+        var tried = Set<String>()
+        for cap in [3840, 3072, 2560, 1920, 1280] {
+            let size = RestoreMath.nativeVideoProcessingSize(
+                width: sourceWidth,
+                height: sourceHeight,
+                scaleFactor: scaleFactor,
+                maxNativeOutputLongEdge: cap
+            )
+            let key = "\(size.width)×\(size.height)"
+            guard tried.insert(key).inserted else { continue }
+            guard let configuration = VTSuperResolutionScalerConfiguration(
+                frameWidth: size.width,
+                frameHeight: size.height,
+                scaleFactor: scaleFactor,
+                inputType: .video,
+                usePrecomputedFlow: false,
+                qualityPrioritization: .normal,
+                revision: VTSuperResolutionScalerConfiguration.defaultRevision
+            ) else {
+                notes.append("\(key)@\(scaleFactor)× 配置被拒")
+                continue
+            }
+            guard !configuration.supportedPixelFormats.isEmpty else {
+                notes.append("\(key)@\(scaleFactor)× 无可用像素格式")
+                continue
+            }
+            return (
+                Plan(scaleFactor: scaleFactor, inputWidth: size.width, inputHeight: size.height, configuration: configuration),
+                notes
+            )
+        }
+        return (nil, notes)
     }
 
     private static func prepare(
@@ -423,6 +529,7 @@ enum RestoreNativeVideoRunner {
     private static func process(
         processor: VTFrameProcessor,
         configuration: VTSuperResolutionScalerConfiguration,
+        scaleFactor: Int,
         input: CVPixelBuffer,
         presentationTimeStamp: CMTime,
         previousFrame: VTFrameProcessorFrame?,
@@ -465,17 +572,12 @@ enum RestoreNativeVideoRunner {
         return (sourceFrame, destination, destinationFrame)
     }
 
-    private static func nativeInputBuffer(
+    private static func normalizedImage(
         from sampleBuffer: CMSampleBuffer,
-        width: Int,
-        height: Int,
         geometry: VideoGeometry,
         preferredTransform: CGAffineTransform,
-        rotatesInputForProcessing: Bool,
-        format: OSType,
-        attributes: [String: any Sendable],
-        context: CIContext
-    ) throws -> CVPixelBuffer {
+        rotatesInputForProcessing: Bool
+    ) throws -> CIImage {
         guard let decoded = CMSampleBufferGetImageBuffer(sampleBuffer) else {
             throw RestoreError.exportFailed("视频帧没有图像缓冲")
         }
@@ -493,9 +595,26 @@ enum RestoreNativeVideoRunner {
         if rotatesInputForProcessing {
             normalized = normalized.oriented(.right)
         }
-        let input = try pixelBuffer(width: width, height: height, format: format, attributes: attributes, forExport: false)
-        try render(aspectFit(normalized, in: CGSize(width: width, height: height)), to: input, context: context, forExport: false)
-        return input
+        return normalized
+    }
+
+    private static func renderedBuffer(
+        _ image: CIImage,
+        width: Int,
+        height: Int,
+        format: OSType,
+        attributes: [String: any Sendable]?,
+        context: CIContext
+    ) throws -> CVPixelBuffer {
+        let buffer = try pixelBuffer(
+            width: width,
+            height: height,
+            format: format,
+            attributes: attributes,
+            forExport: false
+        )
+        try render(image, to: buffer, context: context, forExport: false)
+        return buffer
     }
 
     private static func image(

@@ -212,6 +212,9 @@ enum RestoreEngine {
                         outputWidth: target.width,
                         outputHeight: target.height,
                         faceModelURL: settings.restoreFaces ? faceModelURL : nil,
+                        denoise: settings.denoise,
+                        sharpen: settings.sharpen,
+                        color: settings.color,
                         progress: progress,
                         onStarted: cancelHandler
                     )
@@ -290,34 +293,38 @@ enum RestoreEngine {
             .cropped(to: target)
     }
 
-    private static func enhance(_ source: CIImage, settings: RestorationSettings) -> CIImage {
+    static func enhance(_ source: CIImage, settings: RestorationSettings) -> CIImage {
+        enhance(source, denoise: settings.denoise, sharpen: settings.sharpen, color: settings.color)
+    }
+
+    static func enhance(_ source: CIImage, denoise: Double, sharpen: Double, color: Double) -> CIImage {
         let originalExtent = source.extent
         var image = source.clampedToExtent()
-        if settings.denoise > 0.001 {
+        if denoise > 0.001 {
             image = image.applyingFilter(
                 "CINoiseReduction",
                 parameters: [
-                    "inputNoiseLevel": 0.008 + settings.denoise * 0.06,
-                    kCIInputSharpnessKey: settings.sharpen * 0.3
+                    "inputNoiseLevel": 0.008 + denoise * 0.06,
+                    kCIInputSharpnessKey: sharpen * 0.3
                 ]
             )
         }
-        if settings.color > 0.001 {
+        if color > 0.001 {
             image = image.applyingFilter(
                 "CIColorControls",
                 parameters: [
-                    kCIInputSaturationKey: 1 + settings.color * 0.45,
-                    kCIInputContrastKey: 1 + settings.color * 0.12,
-                    kCIInputBrightnessKey: settings.color * 0.02
+                    kCIInputSaturationKey: 1 + color * 0.45,
+                    kCIInputContrastKey: 1 + color * 0.12,
+                    kCIInputBrightnessKey: color * 0.02
                 ]
             )
         }
-        if settings.sharpen > 0.001 {
+        if sharpen > 0.001 {
             image = image.applyingFilter(
                 "CIUnsharpMask",
                 parameters: [
                     kCIInputRadiusKey: 1.2,
-                    kCIInputIntensityKey: settings.sharpen * 1.6
+                    kCIInputIntensityKey: sharpen * 1.6
                 ]
             )
         }

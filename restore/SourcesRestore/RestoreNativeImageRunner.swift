@@ -43,7 +43,10 @@ enum RestoreNativeImageRunner {
                 configuration = existing
             } else {
                 guard let created = makeConfiguration(width: tile.width, height: tile.height) else {
-                    throw RestoreError.inferenceFailed("苹果 AI 超分不支持 \(tile.width)×\(tile.height) 的 2× 处理")
+                    let tiers = VTSuperResolutionScalerConfiguration.supportedScaleFactors.sorted()
+                        .map(String.init)
+                        .joined(separator: "/")
+                    throw RestoreError.inferenceFailed("苹果 AI 超分不支持 \(tile.width)×\(tile.height) 的 2× 处理（设备倍率 \(tiers.isEmpty ? "无" : tiers)）")
                 }
                 configurations[size] = created
                 configuration = created
