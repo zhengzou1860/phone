@@ -178,27 +178,9 @@ enum RestoreNativeVideoRunner {
         )
         RestoreJournal.line("视频装配 2/5：写入器与画面输出轨道已接入")
 
-        let audioOutput: AVAssetReaderTrackOutput?
-        let audioInput: AVAssetWriterInput?
-        if let audioTrack = audioTracks.first {
-            let readerOutput = AVAssetReaderTrackOutput(track: audioTrack, outputSettings: nil)
-            guard reader.canAdd(readerOutput) else {
-                throw RestoreError.exportFailed("无法读取原始音频")
-            }
-            reader.add(readerOutput)
-            let passthrough = AVAssetWriterInput(mediaType: .audio, outputSettings: nil)
-            guard writer.canAdd(passthrough) else {
-                throw RestoreError.exportFailed("无法创建原始音频输出轨道")
-            }
-            writer.add(passthrough)
-            audioOutput = readerOutput
-            audioInput = passthrough
-            RestoreJournal.line("视频装配 3/5：音频透传轨道已接入")
-        } else {
-            audioOutput = nil
-            audioInput = nil
-            RestoreJournal.line("视频装配 3/5：原片没有音频轨道")
-        }
+        RestoreJournal.line(
+            "视频装配 3/5：\(audioTracks.isEmpty ? "原片没有音频轨道" : "原片音频留到封装阶段合并，避免音画轨道互相等待")"
+        )
 
         state.install(reader: reader, writer: writer)
         await onStarted { state.cancel() }
@@ -233,8 +215,8 @@ enum RestoreNativeVideoRunner {
         }
         RestoreJournal.line(
             configuration == nil
-                ? "苹果视频超分不可用（\(probing.notes.joined(separator: "，"))），改用内置增强逐帧处理：原片 \(geometry.width)×\(geometry.height)，输出 \(outputWidth)×\(outputHeight)，音频 \(audioOutput == nil ? "无" : "透传")"
-                : "系统 AI 视频超分：原片 \(geometry.width)×\(geometry.height)，原生输入 \(inputWidth)×\(inputHeight)·\(nativeScale)×\(rotatesInputForProcessing ? "（旋转处理）" : "")，输出 \(outputWidth)×\(outputHeight)，音频 \(audioOutput == nil ? "无" : "透传")"
+                ? "苹果视频超分不可用（\(probing.notes.joined(separator: "，"))），改用内置增强逐帧处理：原片 \(geometry.width)×\(geometry.height)，输出 \(outputWidth)×\(outputHeight)，音频 \(audioTracks.isEmpty ? "无" : "封装时合并")"
+                : "系统 AI 视频超分：原片 \(geometry.width)×\(geometry.height)，原生输入 \(inputWidth)×\(inputHeight)·\(nativeScale)×\(rotatesInputForProcessing ? "（旋转处理）" : "")，输出 \(outputWidth)×\(outputHeight)，音频 \(audioTracks.isEmpty ? "无" : "封装时合并")"
         )
         var facePipeline: (session: RestoreFaceRestorationRunner.Session, spec: RestoreModelSpec)?
         if let faceModelURL, let faceSpec = RestoreModelCatalog.spec(for: .gfpgan) {
@@ -269,7 +251,10 @@ enum RestoreNativeVideoRunner {
                 : (configuration == nil ? "内置视频增强与人脸补全已启动" : "苹果 AI 视频超分与人脸补全已启动")
         )
 
-        let context = CIContext(options: [.cacheIntermediates: false])
+        let context = CIContext(options: [
+            .cacheIntermediates: false,
+            .workingColorSpace: CGColorSpaceCreateDeviceRGB()
+        ])
         let estimatedFrameCount = max(0, geometry.duration) * frameRate
         guard estimatedFrameCount.isFinite, estimatedFrameCount < Double(Int.max) else {
             throw RestoreError.exportFailed("视频时长或帧率无效")
@@ -277,7 +262,6 @@ enum RestoreNativeVideoRunner {
         let estimatedFrames = max(1, Int(estimatedFrameCount.rounded(.up)))
         var previousFrame: VTFrameProcessorFrame?
         var previousOutputFrame: VTFrameProcessorFrame?
-        var pendingAudio: CMSampleBuffer?
         var processedFrames = 0
         var faceRestoredFrames = 0
         var loggedFrameMilestone = false
@@ -288,6 +272,9 @@ enum RestoreNativeVideoRunner {
             if let sampleBuffer = videoOutput.copyNextSampleBuffer() {
                 let frameStart = Date()
                 let presentationTimeStamp = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
+                if processedFrames == 0, let decoded = CMSampleBufferGetImageBuffer(sampleBuffer) {
+                    RestoreJournal.line("视频首帧解码像素亮度：\(lumaText(meanLumaBGRA(decoded)))")
+                }
                 var workingImage = try normalizedImage(
                     from: sampleBuffer,
                     geometry: geometry,
@@ -379,6 +366,9 @@ enum RestoreNativeVideoRunner {
                         )
                     }
                 }
+                if processedFrames == 0 {
+                    RestoreJournal.line("视频首帧输出像素亮度：\(lumaText(meanLumaBGRA(nativeOutput)))")
+                }
                 let renderDone = Date()
                 var faceRestoredImage: CGImage?
                 if !loggedFrameMilestone || processedFrames % 30 == 0 {
@@ -445,14 +435,6 @@ enum RestoreNativeVideoRunner {
                     writer: writer,
                     state: state
                 )
-                try await appendAudio(
-                    through: presentationTimeStamp,
-                    output: audioOutput,
-                    input: audioInput,
-                    writer: writer,
-                    state: state,
-                    pending: &pendingAudio
-                )
                 let writeDone = Date()
                 lastFrameAt = writeDone
                 // 卡住时最缺的就是「慢在哪一段」，超过 5 秒的帧把三段耗时写进日志。
@@ -472,14 +454,6 @@ enum RestoreNativeVideoRunner {
                     : "\(stage) \(processedFrames)/\(estimatedFrames) 帧"
                 await progress(value, detail)
             } else {
-                try await appendAudio(
-                    through: nil,
-                    output: audioOutput,
-                    input: audioInput,
-                    writer: writer,
-                    state: state,
-                    pending: &pendingAudio
-                )
                 switch reader.status {
                 case .completed:
                     break
@@ -502,14 +476,6 @@ enum RestoreNativeVideoRunner {
             throw CancellationError()
         }
         try state.checkCancellation()
-        try await appendAudio(
-            through: nil,
-            output: audioOutput,
-            input: audioInput,
-            writer: writer,
-            state: state,
-            pending: &pendingAudio
-        )
         guard processedFrames > 0 else {
             throw RestoreError.exportFailed("没有解码到可处理的视频帧")
         }
@@ -522,16 +488,56 @@ enum RestoreNativeVideoRunner {
         }
         facePipeline = nil
         videoInput.markAsFinished()
-        audioInput?.markAsFinished()
         await writer.finishWriting()
         try state.checkCancellation()
         guard writer.status == .completed else {
             if writer.status == .cancelled { throw CancellationError() }
             throw exportError("视频导出未完成", writer.error)
         }
+        var finalURL = outputURL
+        if let audioTrack = audioTracks.first {
+            await progress(0.99, "合并原片音频")
+            finalURL = try await muxAudio(from: audioTrack, into: outputURL)
+        }
         await progress(1, "视频修复完成")
         try state.checkCancellation()
         completed = true
+        return finalURL
+    }
+
+    private static func muxAudio(from audioTrack: AVAssetTrack, into videoURL: URL) async throws -> URL {
+        let videoAsset = AVURLAsset(url: videoURL)
+        guard let videoTrack = try await videoAsset.loadTracks(withMediaType: .video).first else {
+            throw RestoreError.exportFailed("封装音频时找不到刚生成的视频轨道")
+        }
+        let videoDuration = try await videoTrack.load(.duration)
+        let audioDuration = try await audioTrack.load(.duration)
+        let duration = CMTimeCompare(videoDuration, audioDuration) < 0 ? videoDuration : audioDuration
+        let composition = AVMutableComposition()
+        guard let video = composition.addMutableTrack(withMediaType: .video, preferredTrackID: kCMPersistentTrackID_Invalid),
+              let audio = composition.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid) else {
+            throw RestoreError.exportFailed("无法创建音画封装轨道")
+        }
+        let range = CMTimeRange(start: .zero, duration: duration)
+        try await video.insertTimeRange(range, of: videoTrack, at: .zero)
+        try await audio.insertTimeRange(range, of: audioTrack, at: .zero)
+        let outputURL = FileManager.default.temporaryDirectory.appendingPathComponent(
+            RestoreMath.timestampName(prefix: "native_video_mux_\(UUID().uuidString.prefix(8))", ext: "mov")
+        )
+        try? FileManager.default.removeItem(at: outputURL)
+        guard let exporter = AVAssetExportSession(asset: composition, presetName: AVAssetExportPresetPassthrough) else {
+            throw RestoreError.exportFailed("无法创建音频封装器")
+        }
+        exporter.outputURL = outputURL
+        exporter.outputFileType = .mov
+        exporter.shouldOptimizeForNetworkUse = true
+        await exporter.export()
+        guard exporter.status == .completed else {
+            let detail = exporter.error.map { RestoreInferenceCore.diagnostic(for: $0) } ?? "未知错误"
+            try? FileManager.default.removeItem(at: outputURL)
+            throw RestoreError.exportFailed("合并原片音频失败：\(detail)")
+        }
+        try? FileManager.default.removeItem(at: videoURL)
         return outputURL
     }
 
@@ -798,6 +804,30 @@ enum RestoreNativeVideoRunner {
         value < 0 ? "读不到" : String(format: "%.1f/255", value)
     }
 
+    /// 直接读 BGRA 字节，绕开 CoreImage；用来判断是渲染出来就黑，还是 CoreImage 读不回来。
+    private static func meanLumaBGRA(_ buffer: CVPixelBuffer) -> Double {
+        guard CVPixelBufferGetPixelFormatType(buffer) == kCVPixelFormatType_32BGRA else { return -1 }
+        let status = CVPixelBufferLockBaseAddress(buffer, .readOnly)
+        guard status == noErr, let base = CVPixelBufferGetBaseAddress(buffer) else { return -1 }
+        defer { CVPixelBufferUnlockBaseAddress(buffer, .readOnly) }
+        let width = CVPixelBufferGetWidth(buffer)
+        let height = CVPixelBufferGetHeight(buffer)
+        let bytesPerRow = CVPixelBufferGetBytesPerRow(buffer)
+        let stepX = max(1, width / 32)
+        let stepY = max(1, height / 32)
+        let pixels = base.assumingMemoryBound(to: UInt8.self)
+        var total = 0.0
+        var count = 0
+        for y in stride(from: 0, to: height, by: stepY) {
+            for x in stride(from: 0, to: width, by: stepX) {
+                let offset = y * bytesPerRow + x * 4
+                total += 0.114 * Double(pixels[offset]) + 0.587 * Double(pixels[offset + 1]) + 0.299 * Double(pixels[offset + 2])
+                count += 1
+            }
+        }
+        return count > 0 ? total / Double(count) : -1
+    }
+
     private static func seconds(_ end: Date, _ start: Date) -> String {
         String(format: "%.1f", max(0, end.timeIntervalSince(start)))
     }
@@ -952,50 +982,18 @@ enum RestoreNativeVideoRunner {
             throw RestoreError.inferenceFailed(message)
         }
         defer { CVPixelBufferUnlockBaseAddress(buffer, []) }
-        context.render(image, to: buffer)
-    }
-
-    private static func append(
-        _ sampleBuffer: CMSampleBuffer,
-        to input: AVAssetWriterInput,
-        writer: AVAssetWriter,
-        state: CancellationState
-    ) async throws {
-        try await waitUntilReady(input: input, writer: writer, state: state, track: "音频")
-        try state.checkCancellation()
-        guard input.append(sampleBuffer) else {
-            throw exportError("无法追加媒体样本", writer.error)
-        }
-    }
-
-    private static func appendAudio(
-        through deadline: CMTime?,
-        output: AVAssetReaderTrackOutput?,
-        input: AVAssetWriterInput?,
-        writer: AVAssetWriter,
-        state: CancellationState,
-        pending: inout CMSampleBuffer?
-    ) async throws {
-        guard let output, let input else {
-            pending = nil
-            return
-        }
-        while true {
-            try state.checkCancellation()
-            let sampleBuffer: CMSampleBuffer?
-            if let queued = pending {
-                sampleBuffer = queued
-                pending = nil
-            } else {
-                sampleBuffer = output.copyNextSampleBuffer()
-            }
-            guard let sampleBuffer else { return }
-            if let deadline, CMTimeCompare(CMSampleBufferGetPresentationTimeStamp(sampleBuffer), deadline) > 0 {
-                pending = sampleBuffer
-                return
-            }
-            try await append(sampleBuffer, to: input, writer: writer, state: state)
-        }
+        context.render(
+            image,
+            to: buffer,
+            bounds: CGRect(
+                origin: .zero,
+                size: CGSize(
+                    width: CVPixelBufferGetWidth(buffer),
+                    height: CVPixelBufferGetHeight(buffer)
+                )
+            ),
+            colorSpace: CGColorSpaceCreateDeviceRGB()
+        )
     }
 
     private static func preferredPixelFormat(_ formats: [OSType]) -> OSType {
