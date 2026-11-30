@@ -492,14 +492,14 @@ let restoredContourMask = try RestoreFaceMath.contourMask(
 )
 let restoredContourCenterAlpha = maskAlpha(restoredContourMask, x: 20, y: 20)
 expect(restoredContourCenterAlpha >= 230, "restored-output contour mask stays in the GFPGAN output coordinate space (\(restoredContourCenterAlpha))")
-let chestContour = faceContour.map { CGPoint(x: $0.x, y: $0.y * 0.7) }
-let chestMask = try RestoreFaceMath.contourMask(size: 128, contour: chestContour, transform: contourTransform)
-let chestAlpha = maskAlpha(chestMask, x: 60, y: 120)
-let chestBottomAlpha = maskAlpha(chestMask, x: 60, y: 126)
-let chestSideAlpha = maskAlpha(chestMask, x: 79, y: 120)
-expect(chestAlpha > 150, "face contour mask extends strongly through the neck and upper chest (\(chestAlpha))")
-expect(chestBottomAlpha < chestAlpha, "expanded chest mask still fades at the crop boundary")
-expect(chestSideAlpha > 0 && chestSideAlpha < chestAlpha, "chest mask side boundary fades smoothly instead of forming a hard frame (\(chestSideAlpha))")
+let belowChinAlpha = maskAlpha(contourMask, x: 48, y: 120)
+expect(belowChinAlpha == 0, "face contour mask does not add a separate rectangular neck or chest region (\(belowChinAlpha))")
+expect((0..<128).allSatisfy({ maskAlpha(contourMask, x: $0, y: 127) == 0 }), "face contour mask leaves the entire crop bottom transparent without a rectangular frame")
+expect((0..<128).allSatisfy({ maskAlpha(contourMask, x: 127, y: $0) == 0 }), "face contour mask leaves the entire crop right edge transparent without a rectangular frame")
+let lowerContourSamples = [73, 76, 79, 82].map { Double(maskAlpha(contourMask, x: 48, y: $0)) }
+expect(zip(lowerContourSamples, lowerContourSamples.dropFirst()).allSatisfy({ $0 > $1 }), "face contour lower boundary falls off continuously instead of reaching a rectangular plateau (\(lowerContourSamples))")
+let sideContourSamples = [69, 72, 75, 78].map { Double(maskAlpha(contourMask, x: $0, y: 48)) }
+expect(zip(sideContourSamples, sideContourSamples.dropFirst()).allSatisfy({ $0 > $1 }), "face contour side boundary falls off continuously instead of forming a vertical frame (\(sideContourSamples))")
 let encodedModelID = try JSONEncoder().encode(RestoreModelID.realESRGAN)
 let decodedModelID = try JSONDecoder().decode(RestoreModelID.self, from: encodedModelID)
 expect(decodedModelID == .realESRGAN, "selected super-resolution model survives Codable settings round trips")

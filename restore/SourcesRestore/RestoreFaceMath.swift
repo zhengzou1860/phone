@@ -329,15 +329,12 @@ enum RestoreFaceMath {
             maximumY = max(maximumY, point.y)
         }
         guard maximumX > minimumX, maximumY > minimumY else { throw RestoreError.invalidDimensions }
-        let faceBox = CGRect(x: minimumX, y: minimumY, width: maximumX - minimumX, height: maximumY - minimumY)
         let expansion = Double(size) * 0.04
         let feather = Double(size) * 0.04
-        let faceWidth = Double(faceBox.width)
-        let faceHeight = Double(faceBox.height)
-        let startX = max(0, Int(min(minimumX - expansion - feather, Double(faceBox.minX) - faceWidth).rounded(.down)))
-        let endX = min(size, Int(max(maximumX + expansion + feather, Double(faceBox.maxX) + faceWidth).rounded(.up)) + 1)
-        let startY = max(0, Int(min(minimumY - expansion - feather, Double(faceBox.minY) - faceHeight).rounded(.down)))
-        let endY = size
+        let startX = max(0, Int((minimumX - expansion - feather).rounded(.down)))
+        let endX = min(size, Int((maximumX + expansion + feather).rounded(.up)) + 1)
+        let startY = max(0, Int((minimumY - expansion - feather).rounded(.down)))
+        let endY = min(size, Int((maximumY + expansion + feather).rounded(.up)) + 1)
         let bytesPerRow = ((size * 4 + 15) / 16) * 16
         guard let data = NSMutableData(length: bytesPerRow * size) else {
             throw RestoreError.fileOperation("无法创建人脸轮廓蒙版")
@@ -347,8 +344,7 @@ enum RestoreFaceMath {
             for x in startX..<endX {
                 let point = CGPoint(x: Double(x) + 0.5, y: Double(y) + 0.5)
                 let distance = signedPolygonDistance(point, polygon: polygon)
-                let faceAlpha = smoothAlpha(distance - expansion, feather: feather)
-                let alpha = max(faceAlpha, chestMaskAlpha(point, faceBox: faceBox, size: size))
+                let alpha = smoothAlpha(distance - expansion, feather: feather)
                 let value = UInt8((alpha * 255).rounded())
                 let offset = y * bytesPerRow + x * 4
                 bytes[offset] = value
@@ -402,27 +398,7 @@ enum RestoreFaceMath {
                 if point.x < crossingX { inside.toggle() }
             }
         }
-        return (minimumDistance.squareRoot() * (inside ? -1 : 1))
-    }
-
-    private static func chestMaskAlpha(_ point: CGPoint, faceBox: CGRect, size: Int) -> Double {
-        let unit = Double(size) / 512
-        let centerX = Double(faceBox.midX)
-        let faceWidth = Double(faceBox.width)
-        let faceHeight = Double(faceBox.height)
-        let halfWidth = max(faceWidth * 0.82, 90 * unit)
-        let top = Double(faceBox.maxY) - faceHeight * 0.12
-        let horizontal = ramp(Double(point.x) - (centerX - halfWidth), length: faceWidth * 0.30)
-            * ramp((centerX + halfWidth) - Double(point.x), length: faceWidth * 0.30)
-        let vertical = ramp(Double(point.y) - top, length: faceHeight * 0.24)
-            * ramp(Double(size) - 1 - Double(point.y), length: max(18 * unit, faceHeight * 0.18))
-        return horizontal * vertical * 0.60
-    }
-
-    private static func ramp(_ value: Double, length: Double) -> Double {
-        guard length > 0 else { return value >= 0 ? 1 : 0 }
-        let clamped = max(0, min(1, value / length))
-        return clamped * clamped * (3 - 2 * clamped)
+        return minimumDistance * (inside ? -1 : 1)
     }
 
     private static func center(of points: [CGPoint]) -> CGPoint {

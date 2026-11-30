@@ -229,7 +229,7 @@ enum RestoreFaceRestorationRunner {
                     contour: contour,
                     transform: sourceToPatch
                 )
-                if detailedLogging { RestoreJournal.line("视频人脸遮罩：整脸应用 GFPGAN，仅外侧边缘羽化；颈部和胸口柔和过渡") }
+                if detailedLogging { RestoreJournal.line("视频人脸遮罩：整脸应用 GFPGAN，沿原图脸型轮廓连续羽化") }
             } else if let contour = landmarkPoints(
                 restoredObservation.landmarks?.faceContour,
                 observation: restoredObservation,
