@@ -510,9 +510,9 @@ enum RestoreNativeVideoRunner {
         guard let videoTrack = try await videoAsset.loadTracks(withMediaType: .video).first else {
             throw RestoreError.exportFailed("封装音频时找不到刚生成的视频轨道")
         }
-        let videoDuration = try await videoTrack.load(.duration)
-        let audioDuration = try await audioTrack.load(.duration)
-        let duration = CMTimeCompare(videoDuration, audioDuration) < 0 ? videoDuration : audioDuration
+        let videoRange = try await videoTrack.load(.timeRange)
+        let audioRange = try await audioTrack.load(.timeRange)
+        let duration = CMTimeCompare(videoRange.duration, audioRange.duration) < 0 ? videoRange.duration : audioRange.duration
         let composition = AVMutableComposition()
         guard let video = composition.addMutableTrack(withMediaType: .video, preferredTrackID: kCMPersistentTrackID_Invalid),
               let audio = composition.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid) else {
