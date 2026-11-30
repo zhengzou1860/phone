@@ -446,10 +446,10 @@ let amplified = try RestoreFaceMath.blendedRestoration(restored: amplificationMo
 let amplifiedCanvas = try RestorePixelCanvas(width: 8, height: 8, source: amplified)
 let amplifiedPixel = canvasPixel(amplifiedCanvas, x: 4, y: 4)
 expect(amplifiedPixel.0 == 135 && amplifiedPixel.1 == 68 && amplifiedPixel.2 == 34, "photo restoration strength amplifies the GFPGAN detail delta (\(amplifiedPixel))")
-let videoBlended = try RestoreFaceMath.blendedRestoration(restored: amplificationModel, aligned: amplificationBase, strength: 0.45)
+let videoBlended = try RestoreFaceMath.blendedRestoration(restored: amplificationModel, aligned: amplificationBase, strength: 0.75)
 let videoBlendedCanvas = try RestorePixelCanvas(width: 8, height: 8, source: videoBlended)
 let videoBlendedPixel = canvasPixel(videoBlendedCanvas, x: 4, y: 4)
-expect(videoBlendedPixel.0 == 45 && videoBlendedPixel.1 == 23 && videoBlendedPixel.2 == 11, "video restoration blends less than the full GFPGAN delta (\(videoBlendedPixel))")
+expect(videoBlendedPixel.0 == 75 && videoBlendedPixel.1 == 38 && videoBlendedPixel.2 == 19, "video restoration strengthens skin detail while feature geometry stays protected (\(videoBlendedPixel))")
 let featureMask = try RestoreFaceMath.protectedFeatureMask(
     size: 128,
     regions: [[CGPoint(x: 30, y: 20), CGPoint(x: 40, y: 20), CGPoint(x: 40, y: 30), CGPoint(x: 30, y: 30)]]

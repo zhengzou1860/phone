@@ -12,7 +12,7 @@ enum RestoreFaceRestorationRunner {
 
     static let maximumFaces = 8
     private static let photoRestorationStrength = 1.35
-    private static let videoRestorationStrength = 0.45
+    private static let videoRestorationStrength = 0.75
     private static let minimumAvailableMemory: UInt64 = 896 * 1024 * 1024
 
     actor Session {
