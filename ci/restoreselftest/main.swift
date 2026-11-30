@@ -460,14 +460,23 @@ let featureAboveAlpha = maskAlpha(featureMask, x: 35, y: 5)
 expect(featureAboveAlpha > 0 && featureAboveAlpha < 255, "video eye mask feathers into restorable forehead texture (\(featureAboveAlpha))")
 expect(maskAlpha(featureMask, x: 90, y: 90) == 255, "video eye mask does not block restoration away from the features")
 let sourceFeaturePoint = uploadedSourceFive[0]
-let alignedFeaturePoint = uploadedInputTransform.apply(sourceFeaturePoint)
-let sourceFeatureInPatch = alignedFeaturePoint.applying(outputToSource.matrix.inverted())
+let sourceFeatureInPatch = sourceFeaturePoint.applying(outputToSource.matrix.inverted())
 let featureRoundTrip = sourceFeatureInPatch.applying(outputToSource.matrix)
 let featureRoundTripError = hypot(featureRoundTrip.x - sourceFeaturePoint.x, featureRoundTrip.y - sourceFeaturePoint.y)
 expect(featureRoundTripError < 0.0001, "video feature mask maps source landmarks through the paste inverse without drifting (\(featureRoundTripError)px)")
+let alignedFeaturePoint = uploadedInputTransform.apply(sourceFeaturePoint)
 let legacyFeaturePosition = alignedFeaturePoint.applying(outputToSource.matrix)
 let legacyFeatureError = hypot(legacyFeaturePosition.x - sourceFeaturePoint.x, legacyFeaturePosition.y - sourceFeaturePoint.y)
-expect(legacyFeatureError > 2, "real output remap would drift the eye mask if input-aligned coordinates were reused (\(legacyFeatureError)px)")
+expect(legacyFeatureError > 0.1, "reusing input-aligned coordinates would drift the eye mask (\(legacyFeatureError)px)")
+let loggedInputTransform = RestoreFaceTransform(
+    matrix: CGAffineTransform(a: 0.417264248, b: -0.024790064, c: 0.024790064, d: 0.417264248, tx: -11.2, ty: -105.2),
+    scale: 0.418
+)
+let loggedPasteTransform = CGAffineTransform(a: 2.373554074, b: 0.107782460, c: -0.107782460, d: 2.373554074, tx: 4.6, ty: 260.8)
+let loggedSourceEye = CGPoint(x: 734.0, y: 854.7)
+let loggedLegacyEye = loggedInputTransform.apply(loggedSourceEye).applying(loggedPasteTransform)
+let loggedLegacyEyeError = hypot(loggedLegacyEye.x - loggedSourceEye.x, loggedLegacyEye.y - loggedSourceEye.y)
+expect(loggedLegacyEyeError > 5, "build 42 real transforms displaced the eye mask by more than 5 source pixels (\(loggedLegacyEyeError)px)")
 let contourTransform = RestoreFaceTransform(
     matrix: CGAffineTransform(a: 2, b: 0, c: 0, d: 2, tx: 8, ty: 12),
     scale: 2
