@@ -449,34 +449,25 @@ expect(amplifiedPixel.0 == 135 && amplifiedPixel.1 == 68 && amplifiedPixel.2 == 
 let videoBlended = try RestoreFaceMath.blendedRestoration(restored: amplificationModel, aligned: amplificationBase, strength: 0.75)
 let videoBlendedCanvas = try RestorePixelCanvas(width: 8, height: 8, source: videoBlended)
 let videoBlendedPixel = canvasPixel(videoBlendedCanvas, x: 4, y: 4)
-expect(videoBlendedPixel.0 == 75 && videoBlendedPixel.1 == 38 && videoBlendedPixel.2 == 19, "video restoration strengthens skin detail while feature geometry stays protected (\(videoBlendedPixel))")
-let featureMask = try RestoreFaceMath.protectedFeatureMask(
-    size: 128,
-    regions: [[CGPoint(x: 30, y: 20), CGPoint(x: 40, y: 20), CGPoint(x: 40, y: 30), CGPoint(x: 30, y: 30)]]
-)
-expect(maskAlpha(featureMask, x: 35, y: 25) == 0, "video eye mask excludes GFPGAN repainting over the eye")
-expect(maskAlpha(featureMask, x: 35, y: 14) == 0, "video eye mask also protects the eyelid above the eye")
-let featureAboveAlpha = maskAlpha(featureMask, x: 35, y: 5)
-expect(featureAboveAlpha > 0 && featureAboveAlpha < 255, "video eye mask feathers into restorable forehead texture (\(featureAboveAlpha))")
-expect(maskAlpha(featureMask, x: 90, y: 90) == 255, "video eye mask does not block restoration away from the features")
-let sourceFeaturePoint = uploadedSourceFive[0]
-let sourceFeatureInPatch = sourceFeaturePoint.applying(outputToSource.matrix.inverted())
-let featureRoundTrip = sourceFeatureInPatch.applying(outputToSource.matrix)
-let featureRoundTripError = hypot(featureRoundTrip.x - sourceFeaturePoint.x, featureRoundTrip.y - sourceFeaturePoint.y)
-expect(featureRoundTripError < 0.0001, "video feature mask maps source landmarks through the paste inverse without drifting (\(featureRoundTripError)px)")
-let alignedFeaturePoint = uploadedInputTransform.apply(sourceFeaturePoint)
-let legacyFeaturePosition = alignedFeaturePoint.applying(outputToSource.matrix)
-let legacyFeatureError = hypot(legacyFeaturePosition.x - sourceFeaturePoint.x, legacyFeaturePosition.y - sourceFeaturePoint.y)
-expect(legacyFeatureError > 0.1, "reusing input-aligned coordinates would drift the eye mask (\(legacyFeatureError)px)")
+expect(videoBlendedPixel.0 == 75 && videoBlendedPixel.1 == 38 && videoBlendedPixel.2 == 19, "video restoration applies the stronger GFPGAN delta across the full face (\(videoBlendedPixel))")
+let sourceMaskPoint = uploadedSourceFive[0]
+let sourceMaskInPatch = sourceMaskPoint.applying(outputToSource.matrix.inverted())
+let maskRoundTrip = sourceMaskInPatch.applying(outputToSource.matrix)
+let maskRoundTripError = hypot(maskRoundTrip.x - sourceMaskPoint.x, maskRoundTrip.y - sourceMaskPoint.y)
+expect(maskRoundTripError < 0.0001, "video face boundary maps source landmarks through the paste inverse without drifting (\(maskRoundTripError)px)")
+let alignedMaskPoint = uploadedInputTransform.apply(sourceMaskPoint)
+let legacyMaskPosition = alignedMaskPoint.applying(outputToSource.matrix)
+let legacyMaskError = hypot(legacyMaskPosition.x - sourceMaskPoint.x, legacyMaskPosition.y - sourceMaskPoint.y)
+expect(legacyMaskError > 0.1, "reusing input-aligned coordinates would drift the face boundary (\(legacyMaskError)px)")
 let loggedInputTransform = RestoreFaceTransform(
     matrix: CGAffineTransform(a: 0.417264248, b: -0.024790064, c: 0.024790064, d: 0.417264248, tx: -11.2, ty: -105.2),
     scale: 0.418
 )
 let loggedPasteTransform = CGAffineTransform(a: 2.373554074, b: 0.107782460, c: -0.107782460, d: 2.373554074, tx: 4.6, ty: 260.8)
-let loggedSourceEye = CGPoint(x: 734.0, y: 854.7)
-let loggedLegacyEye = loggedInputTransform.apply(loggedSourceEye).applying(loggedPasteTransform)
-let loggedLegacyEyeError = hypot(loggedLegacyEye.x - loggedSourceEye.x, loggedLegacyEye.y - loggedSourceEye.y)
-expect(loggedLegacyEyeError > 5, "build 42 real transforms displaced the eye mask by more than 5 source pixels (\(loggedLegacyEyeError)px)")
+let loggedSourceBoundary = CGPoint(x: 734.0, y: 854.7)
+let loggedLegacyBoundary = loggedInputTransform.apply(loggedSourceBoundary).applying(loggedPasteTransform)
+let loggedLegacyBoundaryError = hypot(loggedLegacyBoundary.x - loggedSourceBoundary.x, loggedLegacyBoundary.y - loggedSourceBoundary.y)
+expect(loggedLegacyBoundaryError > 5, "build 42 real transforms displaced the face boundary by more than 5 source pixels (\(loggedLegacyBoundaryError)px)")
 let contourTransform = RestoreFaceTransform(
     matrix: CGAffineTransform(a: 2, b: 0, c: 0, d: 2, tx: 8, ty: 12),
     scale: 2
@@ -488,6 +479,7 @@ let faceContour = [
 let contourMask = try RestoreFaceMath.contourMask(size: 128, contour: faceContour, transform: contourTransform)
 let contourCenterAlpha = maskAlpha(contourMask, x: 48, y: 48)
 expect(contourCenterAlpha >= 250, "face contour keeps the aligned facial interior opaque (\(contourCenterAlpha))")
+expect(maskAlpha(contourMask, x: 40, y: 40) == 255 && maskAlpha(contourMask, x: 56, y: 56) == 255, "full-face contour mask leaves eye and lip areas opaque without protection holes")
 expect(maskAlpha(contourMask, x: 110, y: 110) == 0, "face contour excludes forehead and background outside the transformed polygon")
 let contourOutsideEdge = maskAlpha(contourMask, x: 24, y: 48)
 expect(contourOutsideEdge > 0 && contourOutsideEdge < 255, "face contour fades inward outside its transformed edge")
