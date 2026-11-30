@@ -459,6 +459,15 @@ expect(maskAlpha(featureMask, x: 35, y: 14) == 0, "video eye mask also protects 
 let featureAboveAlpha = maskAlpha(featureMask, x: 35, y: 5)
 expect(featureAboveAlpha > 0 && featureAboveAlpha < 255, "video eye mask feathers into restorable forehead texture (\(featureAboveAlpha))")
 expect(maskAlpha(featureMask, x: 90, y: 90) == 255, "video eye mask does not block restoration away from the features")
+let sourceFeaturePoint = uploadedSourceFive[0]
+let alignedFeaturePoint = uploadedInputTransform.apply(sourceFeaturePoint)
+let sourceFeatureInPatch = alignedFeaturePoint.applying(outputToSource.matrix.inverted())
+let featureRoundTrip = sourceFeatureInPatch.applying(outputToSource.matrix)
+let featureRoundTripError = hypot(featureRoundTrip.x - sourceFeaturePoint.x, featureRoundTrip.y - sourceFeaturePoint.y)
+expect(featureRoundTripError < 0.0001, "video feature mask maps source landmarks through the paste inverse without drifting (\(featureRoundTripError)px)")
+let legacyFeaturePosition = alignedFeaturePoint.applying(outputToSource.matrix)
+let legacyFeatureError = hypot(legacyFeaturePosition.x - sourceFeaturePoint.x, legacyFeaturePosition.y - sourceFeaturePoint.y)
+expect(legacyFeatureError > 2, "real output remap would drift the eye mask if input-aligned coordinates were reused (\(legacyFeatureError)px)")
 let contourTransform = RestoreFaceTransform(
     matrix: CGAffineTransform(a: 2, b: 0, c: 0, d: 2, tx: 8, ty: 12),
     scale: 2

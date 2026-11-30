@@ -7,7 +7,7 @@ enum RestoreFaceRestorationRunner {
     private struct FaceAlignment {
         let sourceFive: [CGPoint]
         let transform: RestoreFaceTransform
-        let protectedRegions: [[CGPoint]]
+        let sourceProtectedRegions: [[CGPoint]]
     }
 
     static let maximumFaces = 8
@@ -215,6 +215,10 @@ enum RestoreFaceRestorationRunner {
                     residual
                 ))
             }
+            let sourceToPatch = RestoreFaceTransform(
+                matrix: pasteTransform.matrix.inverted(),
+                scale: 1 / pasteTransform.scale
+            )
             let mask: CGImage
             if preserveFeatureGeometry, let contour = landmarkPoints(
                 observation.landmarks?.faceContour,
@@ -224,10 +228,7 @@ enum RestoreFaceRestorationRunner {
                 mask = try RestoreFaceMath.contourMask(
                     size: spec.tileSize,
                     contour: contour,
-                    transform: RestoreFaceTransform(
-                        matrix: pasteTransform.matrix.inverted(),
-                        scale: 1 / pasteTransform.scale
-                    )
+                    transform: sourceToPatch
                 )
                 if detailedLogging { RestoreJournal.line("视频人脸遮罩：使用原图轮廓，保留脸型；颈部和胸口边缘柔和羽化") }
             } else if let contour = landmarkPoints(
@@ -249,10 +250,7 @@ enum RestoreFaceRestorationRunner {
                 mask = try RestoreFaceMath.contourMask(
                     size: spec.tileSize,
                     contour: contour,
-                    transform: RestoreFaceTransform(
-                        matrix: pasteTransform.matrix.inverted(),
-                        scale: 1 / pasteTransform.scale
-                    )
+                    transform: sourceToPatch
                 )
                 if detailedLogging { RestoreJournal.line("人脸遮罩：输出轮廓不可用，使用扩展后的原图轮廓") }
             } else {
@@ -260,10 +258,10 @@ enum RestoreFaceRestorationRunner {
                 if detailedLogging { RestoreJournal.line("人脸遮罩：输出与原图轮廓均不可用，使用羽化遮罩") }
             }
             let patch: CGImage
-            if preserveFeatureGeometry, !alignment.protectedRegions.isEmpty {
+            if preserveFeatureGeometry, !alignment.sourceProtectedRegions.isEmpty {
                 let featureMask = try RestoreFaceMath.protectedFeatureMask(
                     size: spec.tileSize,
-                    regions: alignment.protectedRegions
+                    regions: alignment.sourceProtectedRegions.map { sourceToPatch.apply($0) }
                 )
                 guard let protectedPatch = maskedPatch(image: enhanced, mask: featureMask),
                       let masked = maskedPatch(image: protectedPatch, mask: mask) else {
@@ -365,13 +363,13 @@ enum RestoreFaceRestorationRunner {
         let faceWidth = observation.boundingBox.width * CGFloat(source.width)
         let faceHeight = observation.boundingBox.height * CGFloat(source.height)
         guard min(faceWidth, faceHeight) * transform.scale >= 32 else { return nil }
-        let protectedRegions = [landmarks.leftEye, landmarks.rightEye, landmarks.outerLips]
+        let sourceProtectedRegions = [landmarks.leftEye, landmarks.rightEye, landmarks.outerLips]
             .compactMap { region -> [CGPoint]? in
                 guard let points = landmarkPoints(region, observation: observation, imageSize: imageSize),
                       points.count >= 3 else { return nil }
-                return points.map { transform.apply($0) }
+                return points
             }
-        return FaceAlignment(sourceFive: sourceFive, transform: transform, protectedRegions: protectedRegions)
+        return FaceAlignment(sourceFive: sourceFive, transform: transform, sourceProtectedRegions: sourceProtectedRegions)
     }
 
     private static func fivePoints(for observation: VNFaceObservation, imageSize: CGSize) -> [CGPoint]? {
