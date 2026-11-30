@@ -966,7 +966,7 @@ enum RestoreNativeVideoRunner {
                 y: (size.height - fittedSize.height) / 2
             ))
         let canvas = CGRect(origin: .zero, size: size)
-        return CIImage(color: .black).cropped(to: canvas).composited(over: normalized.cropped(to: canvas))
+        return normalized.cropped(to: canvas).composited(over: CIImage(color: .black).cropped(to: canvas))
     }
 
     private static func render(
