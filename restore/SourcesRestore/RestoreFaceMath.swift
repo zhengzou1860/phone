@@ -114,9 +114,9 @@ enum RestoreFaceMath {
         return image
     }
 
-    static func amplifiedRestoration(restored: CGImage, aligned: CGImage, strength: Double) throws -> CGImage {
+    static func blendedRestoration(restored: CGImage, aligned: CGImage, strength: Double) throws -> CGImage {
         guard restored.width == aligned.width, restored.height == aligned.height,
-              strength.isFinite, strength >= 1, strength <= 2 else { throw RestoreError.invalidDimensions }
+              strength.isFinite, strength >= 0, strength <= 2 else { throw RestoreError.invalidDimensions }
         let alignedCanvas = try RestorePixelCanvas(width: aligned.width, height: aligned.height, source: aligned)
         let restoredCanvas = try RestorePixelCanvas(width: restored.width, height: restored.height, source: restored)
         let width = restored.width
@@ -306,6 +306,65 @@ enum RestoreFaceMath {
                 intent: .defaultIntent
               ) else {
             throw RestoreError.fileOperation("无法创建人脸融合蒙版")
+        }
+        return image
+    }
+
+    static func protectedFeatureMask(size: Int, regions: [[CGPoint]]) throws -> CGImage {
+        guard size > 0, size <= 2048, !regions.isEmpty else { throw RestoreError.invalidDimensions }
+        let rects: [(rect: CGRect, feather: Double)] = regions.compactMap { region in
+            guard !region.isEmpty, region.allSatisfy({ $0.x.isFinite && $0.y.isFinite }) else { return nil }
+            let minimumX = region.map { $0.x }.min() ?? 0
+            let maximumX = region.map { $0.x }.max() ?? 0
+            let minimumY = region.map { $0.y }.min() ?? 0
+            let maximumY = region.map { $0.y }.max() ?? 0
+            let width = maximumX - minimumX
+            let height = maximumY - minimumY
+            guard width > 0, height > 0 else { return nil }
+            let paddingX = max(3, width * 0.22)
+            let paddingY = max(10, height * 0.85)
+            return (
+                CGRect(x: minimumX - paddingX, y: minimumY - paddingY, width: width + paddingX * 2, height: height + paddingY * 2),
+                max(3, min(paddingX, paddingY) * 0.5)
+            )
+        }
+        guard !rects.isEmpty else { throw RestoreError.invalidDimensions }
+        let bytesPerRow = ((size * 4 + 15) / 16) * 16
+        guard let data = NSMutableData(length: bytesPerRow * size) else {
+            throw RestoreError.fileOperation("无法创建五官保护蒙版")
+        }
+        let bytes = data.mutableBytes.assumingMemoryBound(to: UInt8.self)
+        for y in 0..<size {
+            for x in 0..<size {
+                let point = CGPoint(x: Double(x) + 0.5, y: Double(y) + 0.5)
+                let protection = rects.reduce(1.0) { alpha, item in
+                    let deltaX = max(item.rect.minX - Double(point.x), Double(point.x) - item.rect.maxX, 0)
+                    let deltaY = max(item.rect.minY - Double(point.y), Double(point.y) - item.rect.maxY, 0)
+                    return alpha * smoothAlpha(hypot(deltaX, deltaY), feather: item.feather)
+                }
+                let value = UInt8((protection * 255).rounded())
+                let offset = y * bytesPerRow + x * 4
+                bytes[offset] = value
+                bytes[offset + 1] = value
+                bytes[offset + 2] = value
+                bytes[offset + 3] = value
+            }
+        }
+        guard let provider = CGDataProvider(data: data as CFData),
+              let image = CGImage(
+                width: size,
+                height: size,
+                bitsPerComponent: 8,
+                bitsPerPixel: 32,
+                bytesPerRow: bytesPerRow,
+                space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGBitmapInfo(rawValue: CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.premultipliedLast.rawValue),
+                provider: provider,
+                decode: nil,
+                shouldInterpolate: true,
+                intent: .defaultIntent
+              ) else {
+            throw RestoreError.fileOperation("无法创建五官保护蒙版")
         }
         return image
     }

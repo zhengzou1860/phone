@@ -442,10 +442,22 @@ let faceMask = try RestoreFaceMath.featherMask(size: 64)
 expect(faceMask.width == 64 && faceMask.height == 64, "face feather mask matches the inference patch dimensions")
 let amplificationBase = try solidImage(width: 8, height: 8, red: 0, green: 0, blue: 0)
 let amplificationModel = try solidImage(width: 8, height: 8, red: 100, green: 50, blue: 25)
-let amplified = try RestoreFaceMath.amplifiedRestoration(restored: amplificationModel, aligned: amplificationBase, strength: 1.35)
+let amplified = try RestoreFaceMath.blendedRestoration(restored: amplificationModel, aligned: amplificationBase, strength: 1.35)
 let amplifiedCanvas = try RestorePixelCanvas(width: 8, height: 8, source: amplified)
 let amplifiedPixel = canvasPixel(amplifiedCanvas, x: 4, y: 4)
-expect(amplifiedPixel.0 == 135 && amplifiedPixel.1 == 68 && amplifiedPixel.2 == 34, "restoration strength amplifies the GFPGAN detail delta without shifting geometry (\(amplifiedPixel))")
+expect(amplifiedPixel.0 == 135 && amplifiedPixel.1 == 68 && amplifiedPixel.2 == 34, "photo restoration strength amplifies the GFPGAN detail delta (\(amplifiedPixel))")
+let videoBlended = try RestoreFaceMath.blendedRestoration(restored: amplificationModel, aligned: amplificationBase, strength: 0.45)
+let videoBlendedCanvas = try RestorePixelCanvas(width: 8, height: 8, source: videoBlended)
+let videoBlendedPixel = canvasPixel(videoBlendedCanvas, x: 4, y: 4)
+expect(videoBlendedPixel.0 == 45 && videoBlendedPixel.1 == 23 && videoBlendedPixel.2 == 11, "video restoration blends less than the full GFPGAN delta (\(videoBlendedPixel))")
+let featureMask = try RestoreFaceMath.protectedFeatureMask(
+    size: 128,
+    regions: [[CGPoint(x: 30, y: 20), CGPoint(x: 40, y: 20), CGPoint(x: 40, y: 30), CGPoint(x: 30, y: 30)]]
+)
+expect(maskAlpha(featureMask, x: 35, y: 25) == 0, "video eye mask excludes GFPGAN repainting over the eye")
+expect(maskAlpha(featureMask, x: 35, y: 14) == 0, "video eye mask also protects the eyelid above the eye")
+expect(maskAlpha(featureMask, x: 35, y: 5) == 255, "video eye mask leaves surrounding facial texture restorable")
+expect(maskAlpha(featureMask, x: 90, y: 90) == 255, "video eye mask does not block restoration away from the features")
 let contourTransform = RestoreFaceTransform(
     matrix: CGAffineTransform(a: 2, b: 0, c: 0, d: 2, tx: 8, ty: 12),
     scale: 2

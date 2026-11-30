@@ -7,11 +7,12 @@ enum RestoreFaceRestorationRunner {
     private struct FaceAlignment {
         let sourceFive: [CGPoint]
         let transform: RestoreFaceTransform
+        let protectedRegions: [[CGPoint]]
     }
 
     static let maximumFaces = 8
     private static let photoRestorationStrength = 1.35
-    private static let videoRestorationStrength = 1.0
+    private static let videoRestorationStrength = 0.45
     private static let minimumAvailableMemory: UInt64 = 896 * 1024 * 1024
 
     actor Session {
@@ -64,6 +65,7 @@ enum RestoreFaceRestorationRunner {
             session: Session(modelURL: modelURL, spec: spec),
             spec: spec,
             strength: photoRestorationStrength,
+            preserveFeatureGeometry: false,
             detailedLogging: true,
             progress: progress
         )
@@ -83,6 +85,7 @@ enum RestoreFaceRestorationRunner {
             session: session,
             spec: spec,
             strength: videoRestorationStrength,
+            preserveFeatureGeometry: true,
             detailedLogging: detailedLogging,
             progress: progress
         )
@@ -94,6 +97,7 @@ enum RestoreFaceRestorationRunner {
         session: Session,
         spec: RestoreModelSpec,
         strength: Double,
+        preserveFeatureGeometry: Bool,
         detailedLogging: Bool,
         progress: (@Sendable (Double, String) async -> Void)?
     ) async throws -> Int {
@@ -151,7 +155,7 @@ enum RestoreFaceRestorationRunner {
                     modelDifference.mean, modelDifference.changedPixels
                 ))
             }
-            let enhanced = try RestoreFaceMath.amplifiedRestoration(
+            let enhanced = try RestoreFaceMath.blendedRestoration(
                 restored: restored,
                 aligned: aligned,
                 strength: strength
@@ -212,7 +216,21 @@ enum RestoreFaceRestorationRunner {
                 ))
             }
             let mask: CGImage
-            if let contour = landmarkPoints(
+            if preserveFeatureGeometry, let contour = landmarkPoints(
+                observation.landmarks?.faceContour,
+                observation: observation,
+                imageSize: CGSize(width: source.width, height: source.height)
+            ), !contour.isEmpty {
+                mask = try RestoreFaceMath.contourMask(
+                    size: spec.tileSize,
+                    contour: contour,
+                    transform: RestoreFaceTransform(
+                        matrix: pasteTransform.matrix.inverted(),
+                        scale: 1 / pasteTransform.scale
+                    )
+                )
+                if detailedLogging { RestoreJournal.line("视频人脸遮罩：使用原图轮廓，保留脸型；颈部和胸口边缘柔和羽化") }
+            } else if let contour = landmarkPoints(
                 restoredObservation.landmarks?.faceContour,
                 observation: restoredObservation,
                 imageSize: CGSize(width: enhanced.width, height: enhanced.height)
@@ -241,8 +259,23 @@ enum RestoreFaceRestorationRunner {
                 mask = try RestoreFaceMath.featherMask(size: spec.tileSize)
                 if detailedLogging { RestoreJournal.line("人脸遮罩：输出与原图轮廓均不可用，使用羽化遮罩") }
             }
-            guard let patch = maskedPatch(image: enhanced, mask: mask) else {
-                throw RestoreError.inferenceFailed("无法生成人脸融合图像")
+            let patch: CGImage
+            if preserveFeatureGeometry, !alignment.protectedRegions.isEmpty {
+                let featureMask = try RestoreFaceMath.protectedFeatureMask(
+                    size: spec.tileSize,
+                    regions: alignment.protectedRegions
+                )
+                guard let protectedPatch = maskedPatch(image: enhanced, mask: featureMask),
+                      let masked = maskedPatch(image: protectedPatch, mask: mask) else {
+                    throw RestoreError.inferenceFailed("无法生成眼型保护图像")
+                }
+                patch = masked
+                if detailedLogging { RestoreJournal.line("视频人脸遮罩：保留原片眼型与唇形，仅恢复周围肤色纹理") }
+            } else {
+                guard let masked = maskedPatch(image: enhanced, mask: mask) else {
+                    throw RestoreError.inferenceFailed("无法生成人脸融合图像")
+                }
+                patch = masked
             }
             let before = detailedLogging ? canvas.data.mutableCopy() as? NSMutableData : nil
             if detailedLogging && before == nil { throw RestoreError.inferenceFailed("无法比对人脸补全结果") }
@@ -326,12 +359,19 @@ enum RestoreFaceRestorationRunner {
 
     private static func alignment(for observation: VNFaceObservation, source: CGImage) -> FaceAlignment? {
         let imageSize = CGSize(width: source.width, height: source.height)
-        guard let sourceFive = fivePoints(for: observation, imageSize: imageSize),
+        guard let landmarks = observation.landmarks,
+              let sourceFive = fivePoints(for: observation, imageSize: imageSize),
               let transform = RestoreFaceMath.similarityTransform(from: sourceFive) else { return nil }
         let faceWidth = observation.boundingBox.width * CGFloat(source.width)
         let faceHeight = observation.boundingBox.height * CGFloat(source.height)
         guard min(faceWidth, faceHeight) * transform.scale >= 32 else { return nil }
-        return FaceAlignment(sourceFive: sourceFive, transform: transform)
+        let protectedRegions = [landmarks?.leftEye, landmarks?.rightEye, landmarks?.outerLips]
+            .compactMap { region -> [CGPoint]? in
+                guard let points = landmarkPoints(region, observation: observation, imageSize: imageSize),
+                      points.count >= 3 else { return nil }
+                return points.map { transform.apply($0) }
+            }
+        return FaceAlignment(sourceFive: sourceFive, transform: transform, protectedRegions: protectedRegions)
     }
 
     private static func fivePoints(for observation: VNFaceObservation, imageSize: CGSize) -> [CGPoint]? {
