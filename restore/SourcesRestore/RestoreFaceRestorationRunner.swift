@@ -365,7 +365,7 @@ enum RestoreFaceRestorationRunner {
         let faceWidth = observation.boundingBox.width * CGFloat(source.width)
         let faceHeight = observation.boundingBox.height * CGFloat(source.height)
         guard min(faceWidth, faceHeight) * transform.scale >= 32 else { return nil }
-        let protectedRegions = [landmarks?.leftEye, landmarks?.rightEye, landmarks?.outerLips]
+        let protectedRegions = [landmarks.leftEye, landmarks.rightEye, landmarks.outerLips]
             .compactMap { region -> [CGPoint]? in
                 guard let points = landmarkPoints(region, observation: observation, imageSize: imageSize),
                       points.count >= 3 else { return nil }
