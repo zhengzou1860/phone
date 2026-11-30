@@ -340,7 +340,7 @@ enum RestoreFaceMath {
                 let protection = rects.reduce(1.0) { alpha, item in
                     let deltaX = max(item.rect.minX - Double(point.x), Double(point.x) - item.rect.maxX, 0)
                     let deltaY = max(item.rect.minY - Double(point.y), Double(point.y) - item.rect.maxY, 0)
-                    return alpha * smoothAlpha(hypot(deltaX, deltaY) - item.feather, feather: item.feather)
+                    return alpha * (1 - smoothAlpha(hypot(deltaX, deltaY) - item.feather, feather: item.feather))
                 }
                 let value = UInt8((protection * 255).rounded())
                 let offset = y * bytesPerRow + x * 4
