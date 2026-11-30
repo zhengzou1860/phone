@@ -261,7 +261,9 @@ enum RestoreFaceRestorationRunner {
             if preserveFeatureGeometry, !alignment.sourceProtectedRegions.isEmpty {
                 let featureMask = try RestoreFaceMath.protectedFeatureMask(
                     size: spec.tileSize,
-                    regions: alignment.sourceProtectedRegions.map { sourceToPatch.apply($0) }
+                    regions: alignment.sourceProtectedRegions.map { region in
+                        region.map { sourceToPatch.apply($0) }
+                    }
                 )
                 guard let protectedPatch = maskedPatch(image: enhanced, mask: featureMask),
                       let masked = maskedPatch(image: protectedPatch, mask: mask) else {
