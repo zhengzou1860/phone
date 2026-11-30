@@ -245,7 +245,7 @@ enum RestoreNativeVideoRunner {
                 do {
                     try await session.prepare(detailedLogging: false)
                     facePipeline = (session, faceSpec)
-                    RestoreJournal.line("视频人脸补全：GFPGAN 已加载，每帧独立检测；融合强度 0.75")
+                    RestoreJournal.line("视频人脸补全：GFPGAN 已加载，每帧独立检测；脸型与贴回变换跨帧稳定；融合强度 0.75")
                 } catch {
                     try state.checkCancellation()
                     RestoreJournal.line("视频人脸补全模型不可用，继续普通视频处理：\(RestoreInferenceCore.diagnostic(for: error))")

@@ -18,10 +18,29 @@ enum RestoreFaceRestorationRunner {
         private let modelURL: URL
         private let spec: RestoreModelSpec
         private var loadedModel: RestoreLoadedModel?
+        private var temporalTracker = RestoreFaceTemporalTracker()
 
         init(modelURL: URL, spec: RestoreModelSpec) {
             self.modelURL = modelURL
             self.spec = spec
+        }
+
+        func beginFrame() {
+            temporalTracker.beginFrame()
+        }
+
+        func stabilizeFace(
+            contour: [CGPoint],
+            outputTransform: RestoreFaceTransform,
+            sourceCenter: CGPoint,
+            faceSize: CGFloat
+        ) -> RestoreFaceTemporalSample {
+            temporalTracker.sample(
+                contour: contour,
+                outputTransform: outputTransform,
+                sourceCenter: sourceCenter,
+                faceSize: faceSize
+            )
         }
 
         func prepare(detailedLogging: Bool = true) throws {
@@ -101,6 +120,7 @@ enum RestoreFaceRestorationRunner {
         progress: (@Sendable (Double, String) async -> Void)?
     ) async throws -> Int {
         try Task.checkCancellation()
+        if useSourceContour { await session.beginFrame() }
         let scan = try detectedObservations(in: source)
         let observations = scan.observations
         guard !observations.isEmpty else {
@@ -180,12 +200,13 @@ enum RestoreFaceRestorationRunner {
                 if detailedLogging { RestoreJournal.line("人脸补全：跳过第 \(index + 1) 张脸，修复输出五官 landmarks 不完整") }
                 continue
             }
-            guard let pasteTransform = RestoreFaceMath.similarityTransform(from: restoredFive, to: alignment.sourceFive) else {
+            guard let outputToSource = RestoreFaceMath.similarityTransform(from: restoredFive, to: alignment.sourceFive) else {
                 if detailedLogging { RestoreJournal.line("人脸补全：跳过第 \(index + 1) 张脸，无法计算输出到原图的五点变换") }
                 continue
             }
+            var pasteTransform = outputToSource
             let residual = zip(restoredFive, alignment.sourceFive).map { pair -> Double in
-                let mapped = pasteTransform.apply(pair.0)
+                let mapped = outputToSource.apply(pair.0)
                 let deltaX = Double(mapped.x - pair.1.x)
                 let deltaY = Double(mapped.y - pair.1.y)
                 return (deltaX * deltaX + deltaY * deltaY).squareRoot()
@@ -203,33 +224,48 @@ enum RestoreFaceRestorationRunner {
                 }
                 continue
             }
-            if detailedLogging {
-                RestoreJournal.line("GFPGAN 输出五点：\(describe(restoredFive))")
-                RestoreJournal.line(String(
-                    format: "人脸贴回：缩放 %.3f，旋转 %.1f°，平移 (%.1f, %.1f)，五点最大残差 %.4f px",
-                    pasteTransform.scale,
-                    atan2(pasteTransform.matrix.b, pasteTransform.matrix.a) * 180 / Double.pi,
-                    pasteTransform.matrix.tx,
-                    pasteTransform.matrix.ty,
-                    residual
-                ))
-            }
             let sourceToPatch = RestoreFaceTransform(
                 matrix: pasteTransform.matrix.inverted(),
                 scale: 1 / pasteTransform.scale
             )
             let mask: CGImage
-            if useSourceContour, let contour = landmarkPoints(
+            if useSourceContour,
+               let sourceContour = landmarkPoints(
                 observation.landmarks?.faceContour,
                 observation: observation,
                 imageSize: CGSize(width: source.width, height: source.height)
-            ), !contour.isEmpty {
+               ),
+               !sourceContour.isEmpty,
+               let outputToCanonical = RestoreFaceMath.similarityTransform(from: restoredFive) {
+                let canonicalContour = sourceContour.map { alignment.transform.apply($0) }
+                let sample = await session.stabilizeFace(
+                    contour: canonicalContour,
+                    outputTransform: outputToCanonical,
+                    sourceCenter: average(alignment.sourceFive),
+                    faceSize: faceSize
+                )
+                let stabilizedRestoredFive = RestoreFaceMath.template.map { sample.outputTransform.apply($0) }
+                if let stabilizedPaste = RestoreFaceMath.similarityTransform(
+                    from: stabilizedRestoredFive,
+                    to: alignment.sourceFive
+                ) {
+                    pasteTransform = stabilizedPaste
+                }
+                let patchContour = sample.contour.map { sample.outputTransform.matrix.inverted().applying($0) }
                 mask = try RestoreFaceMath.contourMask(
                     size: spec.tileSize,
-                    contour: contour,
-                    transform: sourceToPatch
+                    contour: patchContour,
+                    transform: RestoreFaceTransform(matrix: .identity, scale: 1)
                 )
-                if detailedLogging { RestoreJournal.line("视频人脸遮罩：整脸应用 GFPGAN，沿原图脸型轮廓连续羽化") }
+                if detailedLogging {
+                    RestoreJournal.line("视频人脸遮罩：整脸应用 GFPGAN，标准脸型轮廓跨帧平滑后连续羽化")
+                    RestoreJournal.line(String(
+                        format: "视频人脸稳定：%@，轮廓修正 %.2f px，贴回变换修正 %.2f px",
+                        sample.matched ? "已匹配" : "首帧",
+                        sample.contourCorrection,
+                        sample.transformCorrection
+                    ))
+                }
             } else if let contour = landmarkPoints(
                 restoredObservation.landmarks?.faceContour,
                 observation: restoredObservation,
@@ -255,6 +291,17 @@ enum RestoreFaceRestorationRunner {
             } else {
                 mask = try RestoreFaceMath.featherMask(size: spec.tileSize)
                 if detailedLogging { RestoreJournal.line("人脸遮罩：输出与原图轮廓均不可用，使用羽化遮罩") }
+            }
+            if detailedLogging {
+                RestoreJournal.line("GFPGAN 输出五点：\(describe(restoredFive))")
+                RestoreJournal.line(String(
+                    format: "人脸贴回：缩放 %.3f，旋转 %.1f°，平移 (%.1f, %.1f)，五点最大残差 %.4f px",
+                    pasteTransform.scale,
+                    atan2(pasteTransform.matrix.b, pasteTransform.matrix.a) * 180 / Double.pi,
+                    pasteTransform.matrix.tx,
+                    pasteTransform.matrix.ty,
+                    residual
+                ))
             }
             guard let masked = maskedPatch(image: enhanced, mask: mask) else {
                 throw RestoreError.inferenceFailed("无法生成人脸融合图像")

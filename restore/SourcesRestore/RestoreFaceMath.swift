@@ -408,3 +408,215 @@ enum RestoreFaceMath {
         )
     }
 }
+
+struct RestoreFaceTemporalSample {
+    let contour: [CGPoint]
+    let outputTransform: RestoreFaceTransform
+    let contourCorrection: Double
+    let transformCorrection: Double
+    let matched: Bool
+}
+
+struct RestoreFaceTemporalTracker {
+    private struct Track {
+        var contour: [CGPoint]
+        var outputTransform: RestoreFaceTransform
+        var sourceCenter: CGPoint
+        var lastFrame: Int
+    }
+
+    private var tracks: [Track] = []
+    private var frameIndex = 0
+    private let contourPointCount = 64
+    private let maximumMissedFrames = 12
+
+    mutating func beginFrame() {
+        frameIndex += 1
+        tracks.removeAll { frameIndex - $0.lastFrame > maximumMissedFrames }
+    }
+
+    mutating func sample(
+        contour: [CGPoint],
+        outputTransform: RestoreFaceTransform,
+        sourceCenter: CGPoint,
+        faceSize: CGFloat
+    ) -> RestoreFaceTemporalSample {
+        guard let normalized = RestoreFaceMath.normalizedContour(contour, count: contourPointCount) else {
+            return RestoreFaceTemporalSample(
+                contour: contour,
+                outputTransform: outputTransform,
+                contourCorrection: 0,
+                transformCorrection: 0,
+                matched: false
+            )
+        }
+        guard let trackIndex = matchingTrack(sourceCenter: sourceCenter, faceSize: faceSize) else {
+            if tracks.count >= 8 { tracks.removeFirst() }
+            tracks.append(Track(
+                contour: normalized,
+                outputTransform: outputTransform,
+                sourceCenter: sourceCenter,
+                lastFrame: frameIndex
+            ))
+            return RestoreFaceTemporalSample(
+                contour: normalized,
+                outputTransform: outputTransform,
+                contourCorrection: 0,
+                transformCorrection: 0,
+                matched: false
+            )
+        }
+        var track = tracks[trackIndex]
+        let aligned = RestoreFaceMath.cyclicallyAlignedContour(normalized, to: track.contour)
+        let contourCorrection = RestoreFaceMath.contourRMS(aligned, track.contour)
+        let transformCorrection = RestoreFaceMath.transformRMS(outputTransform, track.outputTransform)
+        let contourWeight = adaptiveWeight(correction: contourCorrection, base: 0.32, threshold: 18)
+        let transformWeight = adaptiveWeight(correction: transformCorrection, base: 0.28, threshold: 10)
+        let smoothedContour = zip(track.contour, aligned).map { previous, current in
+            CGPoint(
+                x: previous.x + (current.x - previous.x) * contourWeight,
+                y: previous.y + (current.y - previous.y) * contourWeight
+            )
+        }
+        let smoothedTransform = RestoreFaceMath.interpolatedTransform(
+            from: track.outputTransform,
+            to: outputTransform,
+            weight: transformWeight
+        )
+        track.contour = smoothedContour
+        track.outputTransform = smoothedTransform
+        track.sourceCenter = sourceCenter
+        track.lastFrame = frameIndex
+        tracks[trackIndex] = track
+        return RestoreFaceTemporalSample(
+            contour: smoothedContour,
+            outputTransform: smoothedTransform,
+            contourCorrection: contourCorrection,
+            transformCorrection: transformCorrection,
+            matched: true
+        )
+    }
+
+    private func matchingTrack(sourceCenter: CGPoint, faceSize: CGFloat) -> Int? {
+        var bestIndex: Int?
+        var bestDistance = Double.greatestFiniteMagnitude
+        let maximumDistance = max(32, Double(faceSize) * 0.65)
+        for (index, track) in tracks.enumerated() where track.lastFrame != frameIndex {
+            let distance = hypot(
+                Double(sourceCenter.x - track.sourceCenter.x),
+                Double(sourceCenter.y - track.sourceCenter.y)
+            )
+            if distance <= maximumDistance, distance < bestDistance {
+                bestDistance = distance
+                bestIndex = index
+            }
+        }
+        return bestIndex
+    }
+
+    private func adaptiveWeight(correction: Double, base: Double, threshold: Double) -> CGFloat {
+        CGFloat(min(0.85, base + 0.45 * min(1, correction / threshold)))
+    }
+}
+
+fileprivate extension RestoreFaceMath {
+    static func normalizedContour(_ contour: [CGPoint], count: Int) -> [CGPoint]? {
+        guard count >= 3 else { return nil }
+        var points = contour.filter { $0.x.isFinite && $0.y.isFinite }
+        if points.count > 1, points.first == points.last { points.removeLast() }
+        guard points.count >= 3 else { return nil }
+        let area = points.indices.reduce(0.0) { total, index in
+            let first = points[index]
+            let second = points[(index + 1) % points.count]
+            return total + Double(first.x * second.y - second.x * first.y)
+        }
+        if area < 0 { points.reverse() }
+        var lengths: [Double] = []
+        var perimeter = 0.0
+        for index in points.indices {
+            let first = points[index]
+            let second = points[(index + 1) % points.count]
+            let length = hypot(Double(second.x - first.x), Double(second.y - first.y))
+            lengths.append(length)
+            perimeter += length
+        }
+        guard perimeter > 0.000001 else { return nil }
+        var result: [CGPoint] = []
+        var segment = 0
+        var accumulated = 0.0
+        for index in 0..<count {
+            let target = perimeter * Double(index) / Double(count)
+            while segment < points.count - 1, accumulated + lengths[segment] < target {
+                accumulated += lengths[segment]
+                segment += 1
+            }
+            let first = points[segment]
+            let second = points[(segment + 1) % points.count]
+            let fraction = lengths[segment] > 0 ? (target - accumulated) / lengths[segment] : 0
+            result.append(CGPoint(
+                x: first.x + (second.x - first.x) * CGFloat(fraction),
+                y: first.y + (second.y - first.y) * CGFloat(fraction)
+            ))
+        }
+        return result
+    }
+
+    static func cyclicallyAlignedContour(_ contour: [CGPoint], to reference: [CGPoint]) -> [CGPoint] {
+        guard !contour.isEmpty, contour.count == reference.count else { return contour }
+        var bestShift = 0
+        var bestError = Double.greatestFiniteMagnitude
+        for shift in 0..<contour.count {
+            var error = 0.0
+            for index in contour.indices {
+                let first = contour[(index + shift) % contour.count]
+                let second = reference[index]
+                error += Double((first.x - second.x) * (first.x - second.x) + (first.y - second.y) * (first.y - second.y))
+            }
+            if error < bestError {
+                bestError = error
+                bestShift = shift
+            }
+        }
+        return contour.indices.map { contour[($0 + bestShift) % contour.count] }
+    }
+
+    static func contourRMS(_ first: [CGPoint], _ second: [CGPoint]) -> Double {
+        guard first.count == second.count, !first.isEmpty else { return 0 }
+        let total = zip(first, second).reduce(0.0) { sum, pair in
+            let deltaX = Double(pair.0.x - pair.1.x)
+            let deltaY = Double(pair.0.y - pair.1.y)
+            return sum + deltaX * deltaX + deltaY * deltaY
+        }
+        return (total / Double(first.count)).squareRoot()
+    }
+
+    static func transformRMS(_ first: RestoreFaceTransform, _ second: RestoreFaceTransform) -> Double {
+        contourRMS(template.map(first.apply), template.map(second.apply))
+    }
+
+    static func interpolatedTransform(
+        from first: RestoreFaceTransform,
+        to second: RestoreFaceTransform,
+        weight: CGFloat
+    ) -> RestoreFaceTransform {
+        let amount = max(0, min(1, weight))
+        let firstScale = hypot(first.matrix.a, first.matrix.b)
+        let secondScale = hypot(second.matrix.a, second.matrix.b)
+        let firstAngle = atan2(first.matrix.b, first.matrix.a)
+        let secondAngle = atan2(second.matrix.b, second.matrix.a)
+        let angleDelta = atan2(sin(secondAngle - firstAngle), cos(secondAngle - firstAngle))
+        let scale = firstScale + (secondScale - firstScale) * amount
+        let angle = firstAngle + angleDelta * amount
+        return RestoreFaceTransform(
+            matrix: CGAffineTransform(
+                a: scale * cos(angle),
+                b: scale * sin(angle),
+                c: -scale * sin(angle),
+                d: scale * cos(angle),
+                tx: first.matrix.tx + (second.matrix.tx - first.matrix.tx) * amount,
+                ty: first.matrix.ty + (second.matrix.ty - first.matrix.ty) * amount
+            ),
+            scale: scale
+        )
+    }
+}

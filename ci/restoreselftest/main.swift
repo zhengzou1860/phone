@@ -500,6 +500,117 @@ let lowerContourSamples = [73, 76, 79, 82].map { Double(maskAlpha(contourMask, x
 expect(zip(lowerContourSamples, lowerContourSamples.dropFirst()).allSatisfy({ $0 > $1 }), "face contour lower boundary falls off continuously instead of reaching a rectangular plateau (\(lowerContourSamples))")
 let sideContourSamples = [69, 72, 75, 78].map { Double(maskAlpha(contourMask, x: $0, y: 48)) }
 expect(zip(sideContourSamples, sideContourSamples.dropFirst()).allSatisfy({ $0 > $1 }), "face contour side boundary falls off continuously instead of forming a vertical frame (\(sideContourSamples))")
+
+func testContourRMS(_ first: [CGPoint], _ second: [CGPoint]) -> Double {
+    guard first.count == second.count, !first.isEmpty else { return 0 }
+    let total = zip(first, second).reduce(0.0) { sum, pair in
+        let deltaX = Double(pair.0.x - pair.1.x)
+        let deltaY = Double(pair.0.y - pair.1.y)
+        return sum + deltaX * deltaX + deltaY * deltaY
+    }
+    return (total / Double(first.count)).squareRoot()
+}
+
+let temporalContour = (0..<16).map { index -> CGPoint in
+    let angle = Double(index) / 16 * 2 * Double.pi
+    return CGPoint(x: 256 + cos(angle) * 100, y: 256 + sin(angle) * 120)
+}
+let temporalJitter = temporalContour.map { CGPoint(x: $0.x + 8, y: $0.y - 3) }
+let temporalIdentity = RestoreFaceTransform(matrix: .identity, scale: 1)
+let temporalShifted = RestoreFaceTransform(
+    matrix: CGAffineTransform(a: 1, b: 0, c: 0, d: 1, tx: 12, ty: -4),
+    scale: 1
+)
+var temporalTracker = RestoreFaceTemporalTracker()
+temporalTracker.beginFrame()
+let temporalFirst = temporalTracker.sample(
+    contour: temporalContour,
+    outputTransform: temporalIdentity,
+    sourceCenter: CGPoint(x: 300, y: 300),
+    faceSize: 240
+)
+expect(!temporalFirst.matched && temporalFirst.contour.count == 64, "first video face establishes a normalized temporal track")
+temporalTracker.beginFrame()
+let temporalSecond = temporalTracker.sample(
+    contour: temporalJitter,
+    outputTransform: temporalShifted,
+    sourceCenter: CGPoint(x: 301, y: 299),
+    faceSize: 240
+)
+let temporalSmoothedContourDelta = zip(temporalFirst.contour, temporalSecond.contour).map {
+    hypot(Double($0.x - $1.x), Double($0.y - $1.y))
+}.reduce(0, +) / Double(temporalFirst.contour.count)
+expect(temporalSecond.matched && temporalSecond.contourCorrection > 7 && temporalSecond.contourCorrection < 9, "matched video face reports real contour jitter (\(temporalSecond.contourCorrection)px)")
+expect(temporalSmoothedContourDelta > 1 && temporalSmoothedContourDelta < 7, "temporal contour smoothing reduces frame-to-frame boundary motion (\(temporalSmoothedContourDelta)px)")
+expect(temporalSecond.transformCorrection > 10, "matched video face reports output-transform jitter (\(temporalSecond.transformCorrection)px)")
+let temporalSmoothedTransformDelta = testContourRMS(
+    RestoreFaceMath.template.map(temporalSecond.outputTransform.apply),
+    RestoreFaceMath.template.map(temporalShifted.apply)
+)
+let temporalRawTransformDelta = testContourRMS(
+    RestoreFaceMath.template.map(temporalIdentity.apply),
+    RestoreFaceMath.template.map(temporalShifted.apply)
+)
+expect(temporalSmoothedTransformDelta > 0.1 && temporalSmoothedTransformDelta < temporalRawTransformDelta * 0.8, "temporal transform smoothing pulls GFPGAN paste geometry toward the stable track (\(temporalSmoothedTransformDelta)px)")
+
+var cyclicTracker = RestoreFaceTemporalTracker()
+cyclicTracker.beginFrame()
+let cyclicFirst = cyclicTracker.sample(
+    contour: temporalContour,
+    outputTransform: temporalIdentity,
+    sourceCenter: CGPoint(x: 300, y: 300),
+    faceSize: 240
+)
+cyclicTracker.beginFrame()
+let shiftedContour = Array(cyclicFirst.contour.dropFirst(7)) + Array(cyclicFirst.contour.prefix(7))
+let cyclicSecond = cyclicTracker.sample(
+    contour: shiftedContour,
+    outputTransform: temporalIdentity,
+    sourceCenter: CGPoint(x: 300, y: 300),
+    faceSize: 240
+)
+let cyclicUnalignedError = testContourRMS(cyclicFirst.contour, shiftedContour)
+expect(cyclicSecond.matched && cyclicUnalignedError > 50 && cyclicSecond.contourCorrection < 5, "temporal contour alignment absorbs cyclic landmark starting-point changes (\(cyclicUnalignedError)px to \(cyclicSecond.contourCorrection)px)")
+
+var separateTracker = RestoreFaceTemporalTracker()
+separateTracker.beginFrame()
+_ = separateTracker.sample(contour: temporalContour, outputTransform: temporalIdentity, sourceCenter: CGPoint(x: 100, y: 200), faceSize: 240)
+let secondFaceContour = temporalContour.map { CGPoint(x: $0.x + 400, y: $0.y) }
+_ = separateTracker.sample(contour: secondFaceContour, outputTransform: temporalIdentity, sourceCenter: CGPoint(x: 700, y: 200), faceSize: 240)
+separateTracker.beginFrame()
+let separateFirstFace = separateTracker.sample(contour: temporalJitter, outputTransform: temporalShifted, sourceCenter: CGPoint(x: 101, y: 199), faceSize: 240)
+let separateSecondFace = separateTracker.sample(contour: secondFaceContour, outputTransform: temporalIdentity, sourceCenter: CGPoint(x: 701, y: 199), faceSize: 240)
+expect(separateFirstFace.matched && separateFirstFace.contourCorrection > 7 && separateFirstFace.contourCorrection < 9, "nearby faces keep independent temporal tracks")
+expect(separateSecondFace.matched && separateSecondFace.contourCorrection < 0.001 && separateSecondFace.transformCorrection < 0.001, "second nearby face does not inherit the first face's jitter")
+
+var expiringTracker = RestoreFaceTemporalTracker()
+expiringTracker.beginFrame()
+_ = expiringTracker.sample(contour: temporalContour, outputTransform: temporalIdentity, sourceCenter: CGPoint(x: 300, y: 300), faceSize: 240)
+for _ in 0..<12 { expiringTracker.beginFrame() }
+let retainedTrack = expiringTracker.sample(contour: temporalContour, outputTransform: temporalIdentity, sourceCenter: CGPoint(x: 300, y: 300), faceSize: 240)
+for _ in 0..<13 { expiringTracker.beginFrame() }
+let expiredTrack = expiringTracker.sample(contour: temporalContour, outputTransform: temporalIdentity, sourceCenter: CGPoint(x: 300, y: 300), faceSize: 240)
+expect(retainedTrack.matched, "face temporal track survives the documented missed-frame window")
+expect(!expiredTrack.matched, "face temporal track expires instead of stabilizing a returning stranger")
+
+func rotationTransform(_ angle: Double) -> RestoreFaceTransform {
+    RestoreFaceTransform(
+        matrix: CGAffineTransform(
+            a: cos(angle), b: sin(angle),
+            c: -sin(angle), d: cos(angle),
+            tx: 0, ty: 0
+        ),
+        scale: 1
+    )
+}
+var rotationTracker = RestoreFaceTemporalTracker()
+rotationTracker.beginFrame()
+_ = rotationTracker.sample(contour: temporalContour, outputTransform: rotationTransform(170 * Double.pi / 180), sourceCenter: CGPoint(x: 300, y: 300), faceSize: 240)
+rotationTracker.beginFrame()
+let wrappedRotation = rotationTracker.sample(contour: temporalContour, outputTransform: rotationTransform(-170 * Double.pi / 180), sourceCenter: CGPoint(x: 300, y: 300), faceSize: 240)
+let wrappedAngle = atan2(wrappedRotation.outputTransform.matrix.b, wrappedRotation.outputTransform.matrix.a)
+expect(wrappedRotation.matched && abs(wrappedAngle) > 2.9, "temporal rotation interpolation takes the short path across the angle boundary")
+
 let encodedModelID = try JSONEncoder().encode(RestoreModelID.realESRGAN)
 let decodedModelID = try JSONDecoder().decode(RestoreModelID.self, from: encodedModelID)
 expect(decodedModelID == .realESRGAN, "selected super-resolution model survives Codable settings round trips")
