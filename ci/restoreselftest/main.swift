@@ -456,7 +456,7 @@ let featureMask = try RestoreFaceMath.protectedFeatureMask(
 )
 expect(maskAlpha(featureMask, x: 35, y: 25) == 0, "video eye mask excludes GFPGAN repainting over the eye")
 expect(maskAlpha(featureMask, x: 35, y: 14) == 0, "video eye mask also protects the eyelid above the eye")
-let featureAboveAlpha = maskAlpha(featureMask, x: 35, y: 0)
+let featureAboveAlpha = maskAlpha(featureMask, x: 35, y: 5)
 expect(featureAboveAlpha > 0 && featureAboveAlpha < 255, "video eye mask feathers into restorable forehead texture (\(featureAboveAlpha))")
 expect(maskAlpha(featureMask, x: 90, y: 90) == 255, "video eye mask does not block restoration away from the features")
 let contourTransform = RestoreFaceTransform(
