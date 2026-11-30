@@ -93,6 +93,16 @@ enum RestoreNativeVideoRunner {
             try state.checkCancellation()
             throw exportError("无法读取视频或音频轨道", error)
         }
+        RestoreJournal.line(String(
+            format: "视频轨道变换：旋转 %.1f°，矩阵 (%.3f, %.3f, %.3f, %.3f, %.1f, %.1f)",
+            atan2(preferredTransform.b, preferredTransform.a) * 180 / Double.pi,
+            preferredTransform.a,
+            preferredTransform.b,
+            preferredTransform.c,
+            preferredTransform.d,
+            preferredTransform.tx,
+            preferredTransform.ty
+        ))
         let probing = makePlan(sourceWidth: geometry.width, sourceHeight: geometry.height)
         let outputSize = CGSize(width: outputWidth, height: outputHeight)
         RestoreJournal.line(
@@ -370,7 +380,7 @@ enum RestoreNativeVideoRunner {
                     RestoreJournal.line("视频首帧输出像素亮度：\(lumaText(meanLumaBGRA(nativeOutput)))")
                 }
                 let renderDone = Date()
-                var faceRestoredImage: CGImage?
+                var faceRestoredCanvas: RestorePixelCanvas?
                 if !loggedFrameMilestone || processedFrames % 30 == 0 {
                     loggedFrameMilestone = true
                     RestoreJournal.line(
@@ -406,11 +416,9 @@ enum RestoreNativeVideoRunner {
                             detailedLogging: processedFrames == 0
                         )
                         if restoredFaces > 0 {
-                            faceRestoredImage = try canvas.makeImage()
+                            faceRestoredCanvas = canvas
                             faceRestoredFrames += 1
-                            if faceRestoredFrames == 1 {
-                                RestoreJournal.line("视频人脸补全：首帧补好 \(restoredFaces) 张脸，帧尺寸 \(nativeImage.width)×\(nativeImage.height)")
-                            }
+                            RestoreJournal.line("视频人脸补全：第 \(processedFrames + 1) 帧贴回 \(restoredFaces) 张脸，帧尺寸 \(canvas.width)×\(canvas.height)")
                         }
                     } catch {
                         try state.checkCancellation()
@@ -421,7 +429,7 @@ enum RestoreNativeVideoRunner {
                 let faceDone = Date()
                 let writerBuffer = try exportPixelBuffer(
                     from: nativeOutput,
-                    faceRestoredImage: faceRestoredImage,
+                    faceRestoredCanvas: faceRestoredCanvas,
                     rotatesInputForProcessing: rotatesInputForProcessing,
                     outputSize: outputSize,
                     pool: videoAdaptor.pixelBufferPool,
@@ -863,7 +871,7 @@ enum RestoreNativeVideoRunner {
 
     private static func exportPixelBuffer(
         from nativeOutput: CVPixelBuffer,
-        faceRestoredImage: CGImage?,
+        faceRestoredCanvas: RestorePixelCanvas?,
         rotatesInputForProcessing: Bool,
         outputSize: CGSize,
         pool: CVPixelBufferPool?,
@@ -886,9 +894,10 @@ enum RestoreNativeVideoRunner {
                 forExport: true
             )
         }
-        if let faceRestoredImage {
+        if let faceRestoredCanvas {
+            let restoredImage = try faceRestoredCanvas.makeImage()
             try render(
-                aspectFit(CIImage(cgImage: faceRestoredImage), in: outputSize),
+                aspectFit(CIImage(cgImage: restoredImage), in: outputSize),
                 to: output,
                 context: context,
                 forExport: true
