@@ -394,6 +394,19 @@ enum RestoreNativeVideoRunner {
                             rotatesInputForProcessing: rotatesInputForProcessing,
                             context: context
                         )
+                        if processedFrames == 0 {
+                            let bufferSize = CGSize(
+                                width: CVPixelBufferGetWidth(nativeOutput),
+                                height: CVPixelBufferGetHeight(nativeOutput)
+                            )
+                            let bufferLuma = try meanLuma(of: CIImage(cvPixelBuffer: nativeOutput), size: bufferSize, context: context)
+                            let imageLuma = try meanLuma(
+                                of: CIImage(cgImage: nativeImage),
+                                size: CGSize(width: nativeImage.width, height: nativeImage.height),
+                                context: context
+                            )
+                            RestoreJournal.line("视频人脸补全首帧输入：像素缓冲 \(lumaText(bufferLuma))，CGImage \(lumaText(imageLuma))")
+                        }
                         let canvas = try RestorePixelCanvas(width: nativeImage.width, height: nativeImage.height, source: nativeImage)
                         let restoredFaces = try await RestoreFaceRestorationRunner.restore(
                             canvas: canvas,
@@ -421,6 +434,7 @@ enum RestoreNativeVideoRunner {
                     faceRestoredImage: faceRestoredImage,
                     rotatesInputForProcessing: rotatesInputForProcessing,
                     outputSize: outputSize,
+                    pool: videoAdaptor.pixelBufferPool,
                     context: context
                 )
                 try await appendVideo(
@@ -793,17 +807,19 @@ enum RestoreNativeVideoRunner {
         rotatesInputForProcessing: Bool,
         context: CIContext
     ) throws -> CGImage {
-        var image: CGImage?
-        let status = VTCreateCGImageFromCVPixelBuffer(buffer, options: nil, imageOut: &image)
-        guard status == noErr, let image else {
-            throw RestoreError.inferenceFailed("无法读取人脸补全输入帧（VideoToolbox \(status)）")
+        var source = CIImage(cvPixelBuffer: buffer)
+        if rotatesInputForProcessing {
+            source = source.oriented(.left)
         }
-        guard rotatesInputForProcessing else { return image }
-        let rotated = CIImage(cgImage: image).oriented(.left)
-        guard let portrait = context.createCGImage(rotated, from: rotated.extent) else {
-            throw RestoreError.inferenceFailed("无法将超分结果转回竖屏")
+        guard let image = context.createCGImage(
+            source,
+            from: source.extent,
+            format: .RGBA8,
+            colorSpace: CGColorSpaceCreateDeviceRGB()
+        ) else {
+            throw RestoreError.inferenceFailed("无法读取人脸补全输入帧")
         }
-        return portrait
+        return image
     }
 
     private static func exportPixelBuffer(
@@ -811,15 +827,26 @@ enum RestoreNativeVideoRunner {
         faceRestoredImage: CGImage?,
         rotatesInputForProcessing: Bool,
         outputSize: CGSize,
+        pool: CVPixelBufferPool?,
         context: CIContext
     ) throws -> CVPixelBuffer {
-        let output = try pixelBuffer(
-            width: Int(outputSize.width),
-            height: Int(outputSize.height),
-            format: kCVPixelFormatType_32BGRA,
-            attributes: nil,
-            forExport: true
-        )
+        let output: CVPixelBuffer
+        if let pool {
+            var dequeued: CVPixelBuffer?
+            let status = CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &dequeued)
+            guard status == noErr, let dequeued else {
+                throw RestoreError.exportFailed("无法从写入器缓冲池取画面（\(status)）")
+            }
+            output = dequeued
+        } else {
+            output = try pixelBuffer(
+                width: Int(outputSize.width),
+                height: Int(outputSize.height),
+                format: kCVPixelFormatType_32BGRA,
+                attributes: nil,
+                forExport: true
+            )
+        }
         if let faceRestoredImage {
             try render(
                 aspectFit(CIImage(cgImage: faceRestoredImage), in: outputSize),
