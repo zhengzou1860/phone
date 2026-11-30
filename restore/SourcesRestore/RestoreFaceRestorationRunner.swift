@@ -251,7 +251,7 @@ enum RestoreFaceRestorationRunner {
                 ) {
                     pasteTransform = stabilizedPaste
                 }
-                let patchContour = sample.contour.map { sample.outputTransform.matrix.inverted().applying($0) }
+                let patchContour = sample.contour.map { $0.applying(sample.outputTransform.matrix.inverted()) }
                 mask = try RestoreFaceMath.contourMask(
                     size: spec.tileSize,
                     contour: patchContour,
