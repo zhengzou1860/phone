@@ -719,7 +719,16 @@ enum RestoreNativeVideoRunner {
         }
         defer { CVPixelBufferUnlockBaseAddress(decoded, .readOnly) }
         let source = CIImage(cvPixelBuffer: decoded)
-        let transformed = source.transformed(by: preferredTransform)
+        // CoreImage 与轨道变换的坐标方向相反，线性部分要求逆，平移随后由 extent 归一化消除。
+        let linearTransform = CGAffineTransform(
+            a: preferredTransform.a,
+            b: preferredTransform.b,
+            c: preferredTransform.c,
+            d: preferredTransform.d,
+            tx: 0,
+            ty: 0
+        )
+        let transformed = source.transformed(by: linearTransform.inverted())
         var normalized = transformed.transformed(by: CGAffineTransform(
             translationX: -transformed.extent.minX,
             y: -transformed.extent.minY
