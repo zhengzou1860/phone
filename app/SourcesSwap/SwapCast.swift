@@ -24,8 +24,9 @@ enum SwapCast {
 
     /// 视频里的一张脸算不算这个目标：清晰的大脸同一人机上量到 0.72~0.86，不同人 −0.1~0.2。
     /// 但视频里的脸多半是小脸、侧脸、运动糊：同一人会掉到 0.5 上下，不同人偶尔也能冲到 0.5~0.6。
-    /// 这一条由界面上那格「认人阈值」拖（存下来，下次开还在）：往低调＝远一点、糊一点的脸也换得到，
-    /// 往高调＝只换有把握的那几张。
+    /// 这一条只管「像到什么程度才算这个人」，由界面上那格「认人阈值」拖（存下来，下次开还在）：
+    /// 往高调＝只换有把握的那几张，往低调＝远一点、糊一点的脸也放进来。
+    /// 「多小的脸要不要去认」不在这条上，另有一格（identMinPx）——0.56 起两条分开，别再拿这一条当尺寸旋钮用。
     /// 上下限按 0.50 上机那几趟定：0.10、0.11 两档跑完没贴错人（余弦 0.972／0.127／0.501 都认对），
     /// 而界面拖到 0.4 以上就开始漏——漏的还是短边 70 px 往上的清楚脸，不是小脸，
     /// 所以 0.55 那道根本服务不了这片素材；上限压到 0.50，下限给到 0.02＝基本不看余弦，
@@ -46,23 +47,41 @@ enum SwapCast {
         UserDefaults.standard.set(matchCos, forKey: cosKey)
     }
 
-    /// 清楚的线：短边够到它，112 裁片的上采样就不超过 1.75 倍。这条按进链帧上的像素算。
-    static let identMinPx: Double = 64
+    /// 「多小的脸才去认」——这一格和上面那道「多像才算认出来」分开拖。
+    /// 0.55 之前两条挤在一个数上：小脸的余弦本来就被上采样压低，想把远镜头的人捞回来就得把闸门往下压，
+    /// 可闸门一压，清楚大脸那边也把路人放了进来。尺寸归尺寸、像不像归像不像，各一格。
+    /// 这条按 1920 档的像素给，进链窗口不同再折算（见 identFloor）；下限 40＝太小线，
+    /// 比这还小的脸补丁贴出来本来就糊，认到了也没用。
+    static let sizeMinPx: Double = 40
+    static let sizeMaxPx: Double = 160
+    static let sizeKey = "swap.identPx"
+    static let sizeStartPx: Double = 64
+    static var identMinPx: Double {
+        guard let n = UserDefaults.standard.object(forKey: sizeKey) as? NSNumber else { return sizeStartPx }
+        return min(max(n.doubleValue, sizeMinPx), sizeMaxPx)
+    }
 
-    /// 够得着这条线的脸才量身份，而且这条要跟着进链窗口折算——出片 1920 ⇒ 64 px（＝上面那条本身），
+    /// 同 seatCosRange：存过范围外的数会把滑杆顶到头，而判定走夹过的数，两边对不上。开机器时夹一次。
+    static func seatSizeRange() {
+        UserDefaults.standard.set(identMinPx, forKey: sizeKey)
+    }
+
+    /// 够得着这条线的脸才量身份，而且这条要跟着进链窗口折算——出片 1920 ⇒ 就是上面那格本身（默认 64 px），
     /// 预览小窗只有 640，同一个人到这一格里像素少 3 倍，门槛不跟着缩就永远够不着。
     /// 0.45 起那道写死的 64 px 就是这么把多人镜头里除最近那张全挡在门外（短边 36~63 px 根本不量身份），
     /// 看着就成了「只换最大的」；而 0.44 的日志里这些短边还能认出人：目标 0.45~0.64／路人 ≤0.44。
     static func identFloor(longEdge: Int) -> Double { identMinPx * Double(longEdge) / 1920.0 }
 
-    /// 糊过一档（短边够不到 identMinPx）的裁片是上采样糊出来的，整段余弦往上挤：目标掉到 0.5 上下、
-    /// 路人也能冲到 0.44。这一档不动界面那道数，只多要一道「领先第二名」——选了哪道就照哪道判。
+    /// 糊过一档的裁片是上采样糊出来的（112 ÷ 短边 > 1.75 倍），整段余弦往上挤：目标掉到 0.5 上下、
+    /// 路人也能冲到 0.44。这一档不动界面那道数，只多要一道「领先第二名」。
+    /// 这条量的是「裁片放大了几倍」，是绝对像素，不跟着上面那格动——那格调大不等于裁片更清楚。
+    static let blurPx: Double = 64
     static let matchMargin: Double = 0.15
 
     /// 这张脸的余弦算不算认出来了：两档都用界面选的那道闸门，糊档另要领先第二名。
     static func accept(cos: Double, second: Double, shortSide: Double) -> Bool {
         guard cos >= matchCos else { return false }
-        return shortSide < identMinPx ? cos - second >= matchMargin : true
+        return shortSide < blurPx ? cos - second >= matchMargin : true
     }
 
     /// 注册用的那两张网挂在一条串行队列上：连着传三张目标照只装一次。

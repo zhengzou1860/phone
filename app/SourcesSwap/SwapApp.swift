@@ -9,8 +9,10 @@ struct SwapApp: App {
     @UIApplicationDelegateAdaptor(SwapAppDelegate.self) private var delegate
 
     init() {
-        // 先夹一次存着的阈值，再建界面：@AppStorage 是在这里之后才读的，晚一步滑杆就按旧数画把手。
+        // 先夹一次存着的两格阈值（认人余弦＋最小脸短边），再建界面：@AppStorage 是在这里之后才读的，
+        // 晚一步滑杆就按旧数画把手。
         SwapCast.seatCosRange()
+        SwapCast.seatSizeRange()
         // AVFoundation 抛的是 Objective-C 异常，Swift 的 do/catch 抓不住，进程当场就没了，
         // 盘上只剩半截日志。这个钩子是唯一能在断气前把死因写进 swap_log.txt 的地方。
         NSSetUncaughtExceptionHandler { ex in
@@ -105,6 +107,8 @@ struct SwapContentView: View {
     @State private var longIdx = 0                   // 默认 1920（长边上限）
     /// 认人阈值那一格：存进 UserDefaults（键在 SwapCast.cosKey），下次开 App 还在，整片和预览共用同一个数
     @AppStorage(SwapCast.cosKey) private var matchCosVal = SwapCast.cosStart   // ＝最保守那一头（上限 0.50）
+    /// 「多小的脸才去认」那一格：跟上面那道余弦分开，整片和预览共用（键在 SwapCast.sizeKey）。
+    @AppStorage(SwapCast.sizeKey) private var identPxVal = SwapCast.sizeStartPx
     @State private var result = ""
     @State private var outURL: URL?
     /// 一按量四档算力：这一趟几十秒（每档重新装一次两张网），只在后台跑，最后一句留在界面上
@@ -252,9 +256,11 @@ struct SwapContentView: View {
                         }
                         .pickerStyle(.segmented)
                         .disabled(castLocked)
-                        // 这一格是「像到什么程度才算这个人」：素材里的小脸、侧脸、运动糊全挤在 0.1~0.5 那一段，
+                        // 这一格只管「像到什么程度才算这个人」：素材里的小脸、侧脸、运动糊全挤在 0.1~0.5 那一段，
                         // 一个数服务不了所有片子，所以交给现场拖。拖到底＝0.02，等于基本不看余弦：先用它看清
                         // 「这些脸到底认不认得到」，再往上找那道刚好不换错人的线（0.4 往上就开始漏清楚的大脸）。
+                        // 0.55 之前它还兼着当尺寸旋钮——想把远镜头的小脸捞回来就得把它压低，
+                        // 而它一压低，清楚大脸那边也把路人放了进来。尺寸下面另有一格，这一格别再当尺寸用。
                         HStack {
                             Text("认人阈值")
                             Slider(value: $matchCosVal, in: SwapCast.cosMin ... SwapCast.cosMax, step: 0.01)
@@ -262,8 +268,26 @@ struct SwapContentView: View {
                                 .monospacedDigit().frame(minWidth: 42, alignment: .trailing)
                         }
                         .disabled(castLocked)
-                        Text("整片与预览共用｜短边不到 \(String(format: "%.0f", SwapCast.identMinPx)) px 的那一档"
-                             + "还要领先次近 \(String(format: "%.2f", SwapCast.matchMargin))（拖到多低都带这条）")
+                        // 这一格只管「多大的脸才值得去认一次」：够不上这条的脸根本不跑向量网，
+                        // 余弦也就不算数（日志里那句「不是脸，先不认」就是它）。想多捞远镜头的人只拖这一格，
+                        // 上面那道余弦不动——它俩各管一件事，合在一个数上就永远互相拖累。
+                        HStack {
+                            Text("最小脸短边")
+                            Slider(value: $identPxVal, in: SwapCast.sizeMinPx ... SwapCast.sizeMaxPx, step: 4)
+                            Text("\(String(format: "%.0f", SwapCast.identMinPx)) px")
+                                .monospacedDigit().frame(minWidth: 42, alignment: .trailing)
+                        }
+                        .disabled(castLocked)
+                        Text("整片与预览共用｜上面两格都存着，下次开还在")
+                            .font(.caption).textSelection(.enabled)
+                        Text("短边按 1920 档给｜这一趟进链 \(Self.longs[longIdx]) px ⇒ 折算成 "
+                             + "\(String(format: "%.0f", SwapCast.identFloor(longEdge: Self.longs[longIdx]))) px"
+                             + "（再与太小线取大者）｜下限 \(String(format: "%.0f", SwapCast.sizeMinPx)) px 就是那条太小线，"
+                             + "再低也不往下降——那种脸贴出来本来就糊")
+                            .font(.caption).textSelection(.enabled)
+                        Text("另有一条不看上面两格的：短边不到 \(String(format: "%.0f", SwapCast.blurPx)) px 的那一档"
+                             + "（112 裁片是上采样糊出来的，整段余弦被抬高）还要领先次近 "
+                             + String(format: "%.2f", SwapCast.matchMargin) + "（拖到多低都带这条）")
                             .font(.caption).textSelection(.enabled)
 
                         // 量速不动开始换脸那一步：只把上面那格「算力单元」该点哪一个量出来。

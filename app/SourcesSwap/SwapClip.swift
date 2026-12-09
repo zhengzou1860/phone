@@ -218,7 +218,8 @@ enum SwapClip {
             say("目标表 \(i + 1)/\(members.count)：\(m.targetLabel) → 替换「\(m.sourceLabel)」"
                 + "｜认得脸用的余弦闸门 \(String(format: "%.2f", SwapCast.matchCos))"
                 + "，短边 < \(String(format: "%.0f", max(SwapCast.identFloor(longEdge: args.longEdge), args.minFacePx))) px 的不量身份"
-                + "（进链 \(args.longEdge) 折算；糊过 112 那一档的还要领先次近 "
+                + "（界面那格 1920 档 \(String(format: "%.0f", SwapCast.identMinPx)) px，按"
+                + "进链 \(args.longEdge) 折算；糊过 112 那一档（<\(String(format: "%.0f", SwapCast.blurPx)) px）的还要领先次近 "
                 + String(format: "%.2f", SwapCast.matchMargin) + "）"
                 + "｜足迹 \(SwapFacts.footprintMB()) MB")
         }
