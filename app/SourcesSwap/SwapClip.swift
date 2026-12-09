@@ -180,7 +180,6 @@ enum SwapClip {
                                               // all 落回的就是 GPU（比纯 CPU 慢 18 %，足迹还要 854 MB），所以默认按 CPU 钉住；
                                               // CPU 这一档也正是 CI 转换时对账用的那条 fp32 路。界面那格能换
         var longEdge: Int = 1920
-        var minFacePx: Double = 40
         var sampleEvery: Int = 60
         /// 收兵线：换脸网单张 onnx 权重 403 MB，装成 fp32 包还要更大；旧那条线四张小网定的 900 MB 会把正常跑当成越界。
         /// iPhone 11 的单进程水位线在 1.5 GB 上下，踩到就是系统直接杀进程（连一行流水都留不下），所以这条线只能往下压着留。
@@ -217,9 +216,9 @@ enum SwapClip {
             }
             say("目标表 \(i + 1)/\(members.count)：\(m.targetLabel) → 替换「\(m.sourceLabel)」"
                 + "｜认得脸用的余弦闸门 \(String(format: "%.2f", SwapCast.matchCos))"
-                + "，短边 < \(String(format: "%.0f", max(SwapCast.identFloor(longEdge: args.longEdge), args.minFacePx))) px 的不量身份"
-                + "（界面那格 1920 档 \(String(format: "%.0f", SwapCast.identMinPx)) px，按"
-                + "进链 \(args.longEdge) 折算；糊过 112 那一档（<\(String(format: "%.0f", SwapCast.blurPx)) px）的还要领先次近 "
+                + "，短边 < " + String(format: "%.0f", SwapCast.identMinPx) + " px 的不量身份"
+                + "（这条定死在量出来的最小能换值，不给调；糊过 112 那一档（<"
+                + String(format: "%.0f", SwapCast.blurPx) + " px）的还要领先次近 "
                 + String(format: "%.2f", SwapCast.matchMargin) + "）"
                 + "｜足迹 \(SwapFacts.footprintMB()) MB")
         }
@@ -286,8 +285,8 @@ enum SwapClip {
         var nextTrack = 0
         var trackLog: [String] = []
         var preDecodeMs: [Double] = [], preDetectMs: [Double] = []
-        // 量身份的门槛：跟着进链折算（出片 1920 ⇒ 64 px），再和太小线取大者；长边调小它跟着缩
-        let floorPx = max(SwapCast.identFloor(longEdge: args.longEdge), args.minFacePx)
+        // 量身份的门槛：一条定死的绝对线（24 px＝量出来的最小能换值），不跟界面走、也不按进链折算
+        let floorPx = SwapCast.identMinPx
         let pre0 = DispatchTime.now().uptimeNanoseconds
         // 从这一帧的像素缓冲裁 112、过向量网，和目标表比一次余弦。两条路用它：预检的新轨迹、预检失败时的现检。
         func identify(_ pb: CVPixelBuffer, w: Int, h: Int, pts: [CGPoint], src: String, side: Double)
@@ -728,7 +727,7 @@ enum SwapClip {
                 var frameFaces = 0
                 for (fi, ff) in faces.enumerated() {
                     // 两笔账分开：太小＝补丁贴出来也没用；表外＝量过、跟目标表都不像
-                    if ff.side < args.minFacePx {
+                    if ff.side < SwapCast.identMinPx {
                         smallFace += 1
                         continue
                     }

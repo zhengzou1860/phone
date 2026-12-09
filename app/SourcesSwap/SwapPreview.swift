@@ -29,7 +29,6 @@ final class SwapPreview {
         var units: MLComputeUnits = .cpuOnly
         var unitsTxt = "CPU(cpuOnly)"
         var fpsTarget: Double = 16
-        var minFacePx: Double = 40
         var longEdge = 640
     }
 
@@ -338,8 +337,8 @@ final class SwapPreview {
                     var used = Set<Int>()
                     var faces: [PFace] = []
                     var seen = 0
-                    // 量身份的门槛：跟着进链窗口折算（道理见 SwapCast.identFloor），再和「太小贴了也没用」那条取大者
-                    let idFloor = max(SwapCast.identFloor(longEdge: c.longEdge), c.minFacePx)
+                    // 量身份的门槛：一条定死的绝对线，和整片那趟同一个数，不按预览小窗折算
+                    let idFloor = SwapCast.identMinPx
                     for o in obs {
                         let box = SwapVision.pixelBox(o.boundingBox, frameW, frameH)
                         let sd = Double(min(box.width, box.height))
@@ -437,7 +436,7 @@ final class SwapPreview {
                         }
                         // 两笔账分开：太小＝补丁贴出来也没用；表外＝量过、跟目标表都不像。
                         // 先前这两条顺序反了，「没量」全记进「表外」，报告看不出挡下来的到底是哪一道门。
-                        if sd < c.minFacePx {
+                        if sd < SwapCast.identMinPx {
                             smallFace += 1
                             continue
                         }
@@ -715,10 +714,8 @@ final class SwapPreview {
             + "｜镜像 \(mirror)（真点位 \(mirrorReal)／框猜 \(mirrorGuess)）｜画不出 \(netFail)｜点位 \(pointSrc)")
         say("      多人镜头 见到 ≥2 张脸的格 \(nMultiDet)｜其中认到 ≥2 张 \(nMultiSwap)｜真只画上 1 张 \(nMultiHalf)")
         say("      认人用的：界面那道余弦闸门 \(String(format: "%.2f", SwapCast.matchCos))"
-            + "｜量身份的短边门槛 \(String(format: "%.0f", max(SwapCast.identFloor(longEdge: c.longEdge), c.minFacePx))) px"
-            + "＝1920 档 \(String(format: "%.0f", SwapCast.identMinPx)) px 按进链 \(c.longEdge) 折算"
-            + "（\(String(format: "%.0f", SwapCast.identFloor(longEdge: c.longEdge)))）与太小线 "
-            + String(format: "%.0f", c.minFacePx) + " 取大者"
+            + "｜量身份的短边门槛 " + String(format: "%.0f", SwapCast.identMinPx)
+            + " px（定死在量出来的最小能换值，与整片同一道，不按预览小窗折算）"
             + "｜糊档（短边 <\(String(format: "%.0f", SwapCast.blurPx)) px）另要领先次近 "
             + String(format: "%.2f", SwapCast.matchMargin))
         say("      画面停住 超过 0.5 s 素材 \(gapN) 次｜最长 \(String(format: "%.2f", gapMax)) s"
