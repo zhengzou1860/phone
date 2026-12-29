@@ -18,6 +18,9 @@ enum TextChunker {
 
     /// 按上下文大小给两类任务的字数预算（给输出留够空间）。
     static func budget(nCtx: Int) -> Budget {
+        if nCtx >= 8192 {
+            return Budget(rewrite: 3200, read: 5600)
+        }
         if nCtx >= 4096 {
             return Budget(rewrite: 1500, read: 2800)
         }

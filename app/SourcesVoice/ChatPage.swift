@@ -197,7 +197,10 @@ struct ChatPage: View {
     @State private var source = UserDefaults.standard.string(forKey: "chatModelSource") ?? "lan"
     @State private var localModels: [LocalModel] = []
     @State private var localModelName = UserDefaults.standard.string(forKey: "chatLocalModelName") ?? ""
-    @State private var localNctx: Int = UserDefaults.standard.integer(forKey: "chatLocalNCtx") == 4096 ? 4096 : 2048
+    @State private var localNctx: Int = {
+        let v = UserDefaults.standard.integer(forKey: "chatLocalNCtx")
+        return [2048, 4096, 8192].contains(v) ? v : 2048
+    }()
     @State private var localStatus = "还没检查本机模型"
     @State private var localLoadedNote = ""
     @State private var modelImporting = false
@@ -210,6 +213,22 @@ struct ChatPage: View {
     /// 这一页是 fullScreenCover，外面没有导航栏的返回键可点，键盘就一直在（0.1/40 真机报的）。
     private enum InputField: Hashable { case server, draft, prompt }
     @FocusState private var focus: InputField?
+
+    /// 收键盘。多行输入框回车可能只换行，点空白处 SwiftUI 也不会自动收；
+    /// 这一页是 fullScreenCover，没有返回键，所以键盘上必须留一条「完成」的出路。
+    private func hideKeyboard() {
+        focus = nil
+        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder),
+                                        to: nil, from: nil, for: nil)
+    }
+
+    @ToolbarContentBuilder
+    private var keyboardDone: some ToolbarContent {
+        ToolbarItemGroup(placement: .keyboard) {
+            Spacer()
+            Button("完成") { hideKeyboard() }
+        }
+    }
 
     var body: some View {
         GeometryReader { geo in
@@ -236,14 +255,16 @@ struct ChatPage: View {
                     }
                     .onAppear { sc.scrollTo(feed.last?.id, anchor: .bottom) }
                     .onChange(of: scrollTick) { sc.scrollTo(feed.last?.id, anchor: .bottom) }
-                    // 打到一半想看看上面：往下拖这段对话就把键盘带走（不用先发出去）
-                    .scrollDismissesKeyboard(.interactively)
+                    // 打到一半想看看上面：往下拖或点一下对话区就把键盘带走（不用先发出去）
+                    .scrollDismissesKeyboard(.immediately)
+                    .simultaneousGesture(TapGesture().onEnded { hideKeyboard() })
                 }
                 inputBar
             }
             .background(bg.ignoresSafeArea())
         }
         .preferredColorScheme(.dark)
+        .toolbar { keyboardDone }
         .onAppear {
             if !loaded {
                 loaded = true
@@ -584,7 +605,7 @@ struct ChatPage: View {
                         .disableAutocorrection(true)
                         .focused($focus, equals: .server)
                         .submitLabel(.done)
-                        .onSubmit { focus = nil }
+                        .onSubmit { hideKeyboard() }
                         .padding(.horizontal, 10)
                         .padding(.vertical, 6)
                         .background(bg)
@@ -754,7 +775,7 @@ struct ChatPage: View {
                     .background(bg)
                     .overlay(RoundedRectangle(cornerRadius: 6).stroke(edge, lineWidth: 1))
                     .submitLabel(.done)
-                    .onSubmit { focus = nil }
+                    .onSubmit { hideKeyboard() }
                     .onChange(of: sysPrompt) {
                         UserDefaults.standard.set(sysPrompt, forKey: "chatSystemPrompt")
                     }
@@ -812,7 +833,7 @@ struct ChatPage: View {
                     Text("会话：消息连同附件正文存在这台手机的 Documents/chat_feed.json 里，重开 app 接着问；副本太大时图片只留名字和大小（那种图重开后发不出去，气泡上会写明）。「＋ 新开会话」把消息、待发附件、已经念出来的语音文件和这份副本一起清掉，不可恢复。")
                     Text("语音（网页没有这一项）：走的就是 ④ 那条链 —— 系统朗读 → ②③④ 换成你挑的音色。所以一条回答念出来要等它载图（几十秒），长答复按片落盘、边转边写；系统嗓音和音高两个旋钮在主页面、和 ④ 共用。链子两边共用一套，⑥ 在念时主页面那四条不给按，反过来也一样。")
                     Text("语速（网页没有这一项）：上面那一行 0.5–2.0×，和主页面 ①④ 那档是同一个值，调一次三处都跟着，重开 app 也记得。走 TimePitch：只有时长变、音高钉死不动（不是磁带快进那种越放越尖）。正在响的那条当场跟着变，气泡上的「播放」也吃这一档；「原速」回 1.00×。")
-                    Text("键盘：点「发送」或按键盘上的「发送」之后自动收起；打到一半想看看上面的对话，往下拖那段消息也能把它带走。电脑地址那一栏按「完成」收。")
+                    Text("键盘：点「发送」、按键盘上的「发送」，或点键盘上方「完成」都会收起；打到一半想看看上面的对话，往下拖或点一下对话区空白也能把它带走。电脑地址和默认提示词那两栏按「完成」收。")
                 }
                 .font(.system(size: 11))
                 .foregroundColor(muted)
@@ -919,6 +940,7 @@ struct ChatPage: View {
                 Menu {
                     Button("2048（省内存，默认）") { setLocalNctx(2048) }
                     Button("4096（长文，更占内存）") { setLocalNctx(4096) }
+                    Button("8192（超长文，内存吃紧）") { setLocalNctx(8192) }
                 } label: {
                     Text("上下文 \(localNctx)")
                         .font(.system(size: 12))
@@ -1043,6 +1065,7 @@ struct ChatPage: View {
     }
 
     private func closeChat() {
+        hideKeyboard()
         if rewriter.running { rewriter.stop() }
         LocalChatNet.unload()
         VoiceJournal.line("聊天页关闭：卸载本机模型（如果载着）")
@@ -1399,10 +1422,11 @@ struct ChatPage: View {
     // MARK: - 发一条
 
     private func send() {
+        // 发出去就收键盘：这一页没有别的地方能点掉它，留着会一直挡住半屏对话；
+        // 就算此刻不能发（空内容/正在回答/正在改写），按了发送键也应该能把键盘收掉。
+        hideKeyboard()
         let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty || !pend.isEmpty, !busy, !rewriter.running else { return }
-        // 发出去就收键盘：这一页没有别的地方能点掉它，留着会一直挡住半屏对话
-        focus = nil
         if isLocal {
             guard let lm = localModel else {
                 netNote = "还没找到本机模型：点「导入模型(.gguf)」选一个 .gguf（推荐 \(LocalChatNet.defaultModelName)），存在 Documents/：\(LocalChatNet.documentsDir().path)。也可以换更小的模型（如 0.6B Q4）。"

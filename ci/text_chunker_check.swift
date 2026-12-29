@@ -16,8 +16,10 @@ func expect(_ ok: Bool, _ name: String, _ detail: @autoclosure () -> String = ""
 // 1) 预算表
 let b2048 = TextChunker.budget(nCtx: 2048)
 let b4096 = TextChunker.budget(nCtx: 4096)
+let b8192 = TextChunker.budget(nCtx: 8192)
 expect(b2048.rewrite == 600 && b2048.read == 1200, "budget-2048", "rewrite=\(b2048.rewrite) read=\(b2048.read)")
 expect(b4096.rewrite == 1500 && b4096.read == 2800, "budget-4096", "rewrite=\(b4096.rewrite) read=\(b4096.read)")
+expect(b8192.rewrite == 3200 && b8192.read == 5600, "budget-8192", "rewrite=\(b8192.rewrite) read=\(b8192.read)")
 
 // 2) 空文本
 expect(TextChunker.split("", budget: 600).isEmpty, "empty")

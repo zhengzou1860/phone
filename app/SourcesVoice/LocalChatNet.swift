@@ -184,14 +184,14 @@ enum LocalChatNet {
                 if trimForRetry(&msgs) { continue }
                 out.reply = r
                 out.reply.promptTooLong = 0
-                out.reply.error = "输入太长，超出本机上下文（需要 \(r.promptTooLong) token，当前上限 \(nCtx)）。请缩短内容，或把上下文切到 4096。"
+                out.reply.error = "输入太长，超出本机上下文（需要 \(r.promptTooLong) token，当前上限 \(nCtx)）。请缩短内容，或把上下文调到 4096/8192。"
                 return out
             }
             out.raw = raw
             out.reply = r
             return out
         }
-        out.reply.error = "输入反复超出本机上下文，没生成。把上下文切到 4096 或缩短输入再试。"
+        out.reply.error = "输入反复超出本机上下文，没生成。把上下文调到 4096/8192 或缩短输入再试。"
         return out
     }
 
@@ -255,7 +255,7 @@ enum LocalChatNet {
         var text = parts.answer.trimmingCharacters(in: .whitespacesAndNewlines)
         if text.isEmpty {
             if r.hitContextLimit {
-                text = "【本机上下文已满，没写出正文】把上下文切到 4096、缩短输入，或点＋开个新会话再试。"
+                text = "【本机上下文已满，没写出正文】把上下文调到 4096/8192、缩短输入，或点＋开个新会话再试。"
             } else if !parts.think.isEmpty {
                 text = "【仅思考、无最终回答 — 可能被上下文截断，请再试】"
             } else {

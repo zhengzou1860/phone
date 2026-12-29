@@ -181,7 +181,7 @@ final class LocalRewriteRunner: ObservableObject {
             let cleaned = r.text.trimmingCharacters(in: .whitespacesAndNewlines)
             if cleaned.isEmpty {
                 running = false
-                note = "第 \(idx + 1)/\(total) 段模型没输出正文（可能上下文太短/被截断）；点「继续改写」重试这一段，或把上下文切到 4096。"
+                note = "第 \(idx + 1)/\(total) 段模型没输出正文（可能上下文太短/被截断）；点「继续改写」重试这一段，或把上下文调到 4096/8192。"
                 VoiceJournal.line("本机改写空输出：\(sourceName) 第 \(idx + 1)/\(total) 段")
                 return
             }

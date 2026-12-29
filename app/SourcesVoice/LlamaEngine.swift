@@ -187,9 +187,10 @@ final class LlamaEngine {
             return "本机模型加载失败：文件是空的或读不到（\(name)）。重新导入一次，或换一个 .gguf。"
         }
         let head = VoiceFacts.headroomMB()
-        let need = 450 + (nCtx > 2048 ? 300 : 0)
+        // 每多 2048 上下文多留约 300 MB 给 KV cache；8192 要 1350 MB 余量才放行
+        let need = 450 + max(0, (nCtx - 2048) / 2048) * 300
         if head > 0 && head < need {
-            let msg = "内存余量只有 \(head) MB，装不下本机模型（约 1.1 GB，上下文 \(nCtx)）。先关掉别的占内存的 App，或把上下文切到 2048，或换更小的模型（如 0.6B Q4），也可以切回「电脑」。"
+            let msg = "内存余量只有 \(head) MB，装不下本机模型（约 1.1 GB，上下文 \(nCtx) 至少需要 \(need) MB）。先关掉别的占内存的 App，或把上下文降到 4096/2048，或换更小的模型（如 0.6B Q4），也可以切回「电脑」。"
             VoiceJournal.line("本机模型拒绝加载：\(msg)")
             return msg
         }
