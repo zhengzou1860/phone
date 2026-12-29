@@ -337,13 +337,21 @@ jobs:
           cp /tmp/llama-src/include/*.h "$OUT/include/"
           cp /tmp/llama-src/ggml/include/*.h "$OUT/include/"
           echo "=== check symbols ===" >> $L
-          if ! nm -gU "$OUT/libllama_combined.a" 2>/dev/null | grep -q "llama_model_load_from_file"; then
+          nm -g "$OUT/libllama_combined.a" > /tmp/llama-nm.txt 2>>$L
+          echo "nm rc=$? lines=$(wc -l < /tmp/llama-nm.txt)" >> $L
+          head -5 /tmp/llama-nm.txt >> $L 2>&1
+          llama_syms=$(grep -c "llama_model_load_from_file" /tmp/llama-nm.txt || true)
+          metal_syms=$(grep -c "ggml_backend_metal\\|ggml_metal_" /tmp/llama-nm.txt || true)
+          echo "llama_model_load_from_file 命中 $llama_syms 行；metal 命中 $metal_syms 行" >> $L
+          if [ "$llama_syms" = "0" ]; then
             echo "合并静态库里没有 llama_model_load_from_file" >> $L
+            grep "llama_" /tmp/llama-nm.txt | head -10 >> $L 2>&1
             tail -60 $L
             exit 1
           fi
-          if ! nm -gU "$OUT/libllama_combined.a" 2>/dev/null | grep -q "ggml_backend_metal"; then
+          if [ "$metal_syms" = "0" ]; then
             echo "合并静态库里没有 Metal 后端符号" >> $L
+            grep "metal" /tmp/llama-nm.txt | head -10 >> $L 2>&1
             tail -60 $L
             exit 1
           fi
