@@ -200,19 +200,26 @@ enum LocalChatNet {
                      thinking: Bool, web: Bool,
                      onEvent: @escaping (ChatNet.Event) -> Void,
                      onStatus: ((String) -> Void)? = nil) async -> ChatNet.Answer {
-        var msgs: [LocalChatMessage] = [("system", systemPrompt)]
+        var msgs: [LocalChatMessage] = []
+        var userSys = ""
         for item in history {
             guard let role = item["role"] as? String,
                   role == "user" || role == "assistant" || role == "system" else { continue }
             let text = plainText(item["content"]).trimmingCharacters(in: .whitespacesAndNewlines)
             if text.isEmpty { continue }
+            if role == "system" {
+                userSys = text
+                continue
+            }
             msgs.append((role, text))
         }
-        if msgs.count <= 1 {
+        if msgs.isEmpty {
             var a = ChatNet.Answer()
             a.note = "本机对话没有内容可发。"
             return a
         }
+        let sysText = userSys.isEmpty ? systemPrompt : systemPrompt + "\n" + userSys
+        msgs.insert(("system", sysText), at: 0)
         if let i = msgs.lastIndex(where: { $0.role == "user" }) {
             let u = msgs[i]
             if !u.content.contains("/no_think") {
@@ -281,7 +288,7 @@ enum LocalChatNet {
 
     /// 长文纯阅读/问答：按块顺序处理，不把整本塞进上下文。
     static func chatLong(modelPath: URL, nCtx: Int, question: String, sourceName: String, body: String,
-                         stream: Bool,
+                         stream: Bool, extraSystem: String = "",
                          onEvent: @escaping (ChatNet.Event) -> Void,
                          onStatus: ((String) -> Void)? = nil) async -> ChatNet.Answer {
         let budget = TextChunker.budget(nCtx: nCtx).read
@@ -292,6 +299,8 @@ enum LocalChatNet {
             return a
         }
         let q = question.trimmingCharacters(in: .whitespacesAndNewlines)
+        let extra = extraSystem.trimmingCharacters(in: .whitespacesAndNewlines)
+        let sysText = extra.isEmpty ? systemPrompt : systemPrompt + "\n" + extra
         VoiceJournal.line("本机长文阅读：\(sourceName) \(body.count) 字 → \(ps.count) 段（预算 \(budget) 字/段，n_ctx \(nCtx)，问题 \(q.count) 字）")
         var combined = ""
         for p in ps {
@@ -304,7 +313,7 @@ enum LocalChatNet {
             }
             let ctx = p.context.isEmpty ? "" : "【上一段结尾（只供衔接参考）】\n\(p.context)\n\n"
             let userContent = "【长文《\(sourceName)》第 \(p.index + 1)/\(p.total) 段】\n\(ctx)【本段正文】\n\(p.text)\n\n\(instr)\n/no_think"
-            let msgs: [LocalChatMessage] = [("system", systemPrompt), ("user", userContent)]
+            let msgs: [LocalChatMessage] = [("system", sysText), ("user", userContent)]
             let r = await oneShot(modelPath: modelPath, nCtx: nCtx, messages: msgs, onStatus: onStatus)
             if r.cancelled {
                 if combined.isEmpty {

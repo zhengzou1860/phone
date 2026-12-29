@@ -171,6 +171,8 @@ struct ChatPage: View {
 
     @State private var feed: [ChatRecord] = []
     @State private var draft = ""
+    /// 默认提示词：当前会话每次请求作为 system 消息发送；「＋ 新开会话」清空。
+    @State private var sysPrompt = UserDefaults.standard.string(forKey: "chatSystemPrompt") ?? ""
     /// 还没发出去的附件（网页那个 PEND 数组）。发的时候整份并进那条用户消息。
     @State private var pend: [ChatAttach] = []
     @State private var attachPick: AttachPick?
@@ -206,7 +208,7 @@ struct ChatPage: View {
 
     /// 两个输入框各是谁在响。不接这一根的话，点「发送」之后键盘没有任何人收 ——
     /// 这一页是 fullScreenCover，外面没有导航栏的返回键可点，键盘就一直在（0.1/40 真机报的）。
-    private enum InputField: Hashable { case server, draft }
+    private enum InputField: Hashable { case server, draft, prompt }
     @FocusState private var focus: InputField?
 
     var body: some View {
@@ -735,6 +737,39 @@ struct ChatPage: View {
                 Text("语音回复开着，但音色还没挑 ⇒ 回答只出文字。点上面「音色」挑一条样本。")
                     .font(.system(size: 11))
                     .foregroundColor(orange)
+            }
+
+            HStack(alignment: .top, spacing: 8) {
+                Text("默认提示词")
+                    .font(.system(size: 12))
+                    .foregroundColor(muted)
+                    .padding(.top, 7)
+                TextField("可选：设定角色、回答字数等要求（如「你是严谨的编辑，每次回答不超过 300 字」），随每条消息一起发送", text: $sysPrompt, axis: .vertical)
+                    .font(.system(size: 13))
+                    .lineLimit(1...4)
+                    .foregroundColor(fg)
+                    .focused($focus, equals: .prompt)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 7)
+                    .background(bg)
+                    .overlay(RoundedRectangle(cornerRadius: 6).stroke(edge, lineWidth: 1))
+                    .submitLabel(.done)
+                    .onSubmit { focus = nil }
+                    .onChange(of: sysPrompt) {
+                        UserDefaults.standard.set(sysPrompt, forKey: "chatSystemPrompt")
+                    }
+                if !sysPrompt.isEmpty {
+                    Button("清空") {
+                        sysPrompt = ""
+                        UserDefaults.standard.removeObject(forKey: "chatSystemPrompt")
+                    }
+                    .font(.system(size: 12))
+                    .foregroundColor(muted)
+                    .buttonStyle(.plain)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 5)
+                    .overlay(RoundedRectangle(cornerRadius: 5).stroke(edge, lineWidth: 1))
+                }
             }
 
             HStack(alignment: .bottom, spacing: 8) {
@@ -1452,6 +1487,7 @@ struct ChatPage: View {
                     a = await LocalChatNet.chatLong(modelPath: url, nCtx: nCtx, question: q,
                                                     sourceName: sourceName, body: body,
                                                     stream: streamOn,
+                                                    extraSystem: sysPrompt,
                                                     onEvent: { ev in
                         DispatchQueue.main.async { self.apply(ev, aid) }
                     }, onStatus: status)
@@ -1665,6 +1701,8 @@ struct ChatPage: View {
         feed = []
         pend = []
         draft = ""
+        sysPrompt = ""
+        UserDefaults.standard.removeObject(forKey: "chatSystemPrompt")
         try? FileManager.default.removeItem(at: Self.bookURL())
         feed.append(ChatRecord(id: nextID(), role: "system",
                                text: "新会话已开始，之前的消息、附件、语音文件和这台手机上的副本都已清空。"))
@@ -1678,6 +1716,10 @@ struct ChatPage: View {
     /// user 那条的 content 交给 ChatAttachIO：没附件就是原来的纯字符串。
     private func history() -> [[String: Any]] {
         var out: [[String: Any]] = []
+        let prompt = sysPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !prompt.isEmpty {
+            out.append(["role": "system", "content": prompt])
+        }
         for e in feed {
             if e.role == "user" {
                 out.append(["role": "user", "content": ChatAttachIO.content(e)])

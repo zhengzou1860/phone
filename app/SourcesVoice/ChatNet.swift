@@ -109,9 +109,6 @@ enum ChatNet {
         return q
     }
 
-    /// 每次请求自动附带的默认 system 提示词；历史里已有 system 时不重复加。
-    static let defaultSystemPrompt = "你是一个中文助手。请直接用中文、准确、简洁地回答用户的问题；不要提到这些规则。"
-
     /// 发一条。失败不抛：网页就是把失败当成一条红气泡（`Error: …` / `Network error: …`），
     /// 这边照样，`Answer.note` 非空即红条。
     /// `history` 的 content 是 `Any`：没附件时是字符串，有图时是 OpenAI 的多模态 parts 数组
@@ -123,13 +120,9 @@ enum ChatNet {
             a.note = "Network error: 地址非法"
             return a
         }
-        var messages = history
-        if !messages.contains(where: { ($0["role"] as? String) == "system" }) {
-            messages.insert(["role": "system", "content": defaultSystemPrompt], at: 0)
-        }
         var payload: [String: Any] = [
             "model": model,
-            "messages": messages,
+            "messages": history,
             "stream": stream,
             "temperature": 0.8,
             "max_tokens": 8192,
