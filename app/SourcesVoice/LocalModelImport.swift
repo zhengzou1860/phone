@@ -4,18 +4,20 @@ import UIKit
 import UniformTypeIdentifiers
 
 /// 选 .gguf 模型文件。和 DocumentPickerHost 一样自己包 UIDocumentPickerViewController（fileImporter 老坑）。
-/// 这里 asCopy=false：1.1 GB 不让系统先整份拷进临时区（双份空间/双份时间），
-/// 自己拿 security-scoped URL，等 iCloud 占位下载完、查剩余空间后分块拷进 Documents 根目录并报进度。
+/// asCopy=true 和 DocumentPickerHost 一致：LiveContainer 里 startAccessingSecurityScopedResource
+/// 本来就是半残的，asCopy=false 选完文件常常没回调/读不到。系统先拷进 App 临时区后，
+/// 我们把这份临时副本直接 move 到 Documents（同容器同一卷，瞬间完成，不多占空间）；
+/// 只有源不在自己临时区时才走分块拷贝并检查剩余空间、报进度。
 struct ModelImportPickerHost: UIViewControllerRepresentable {
     let onPick: (URL) -> Void
     let onCancel: (String) -> Void
     let onDismiss: () -> Void
 
     func makeUIViewController(context: Context) -> UIDocumentPickerViewController {
-        let vc = UIDocumentPickerViewController(forOpeningContentTypes: [.item], asCopy: false)
+        let vc = UIDocumentPickerViewController(forOpeningContentTypes: [.item], asCopy: true)
         vc.allowsMultipleSelection = false
         vc.delegate = context.coordinator
-        VoiceJournal.line("模型选择器已呈现（asCopy=false，选 .gguf）")
+        VoiceJournal.line("模型选择器已呈现（asCopy=true，选 .gguf）")
         return vc
     }
 
@@ -28,6 +30,7 @@ struct ModelImportPickerHost: UIViewControllerRepresentable {
         init(_ parent: ModelImportPickerHost) { self.parent = parent }
 
         func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+            VoiceJournal.line("模型选择器回调：\(urls.count) 个 URL \(urls.first?.path ?? "-")")
             if let u = urls.first {
                 parent.onPick(u)
             } else {
@@ -74,7 +77,13 @@ enum LocalModelImport {
             return .failure(Failure(message: "选中的是文件夹，不是 .gguf 文件。"))
         }
 
-        if vals?.isUbiquitousItem == true, let st = vals?.ubiquitousItemDownloadingStatus, st != .current, st != .downloaded {
+        let tmpA = FileManager.default.temporaryDirectory.standardizedFileURL.path + "/"
+        let tmpB = URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("tmp").standardizedFileURL.path + "/"
+        let srcP = source.standardizedFileURL.path
+        let isTempCopy = srcP.hasPrefix(tmpA) || srcP.hasPrefix(tmpB)
+        defer { if isTempCopy { try? fm.removeItem(at: source) } }
+
+        if !isTempCopy, vals?.isUbiquitousItem == true, let st = vals?.ubiquitousItemDownloadingStatus, st != .current, st != .downloaded {
             progress("正在从 iCloud 下载模型（下载完才能拷，可能要几分钟）…", nil)
             VoiceJournal.line("模型导入：\(name) 是 iCloud 占位（状态 \(st.rawValue)），开始下载")
             do {
@@ -106,15 +115,17 @@ enum LocalModelImport {
         }
 
         var readURL = source
-        var coordErr: NSError?
-        var coordinated: URL?
-        NSFileCoordinator(filePresenter: nil).coordinate(readingItemAt: source, options: [], error: &coordErr) { u in
-            coordinated = u
+        if !isTempCopy {
+            var coordErr: NSError?
+            var coordinated: URL?
+            NSFileCoordinator(filePresenter: nil).coordinate(readingItemAt: source, options: [], error: &coordErr) { u in
+                coordinated = u
+            }
+            if let ce = coordErr {
+                VoiceJournal.line("模型导入：NSFileCoordinator 提示 \(ce.localizedDescription)，按原 URL 继续试")
+            }
+            if let c = coordinated { readURL = c }
         }
-        if let ce = coordErr {
-            VoiceJournal.line("模型导入：NSFileCoordinator 提示 \(ce.localizedDescription)，按原 URL 继续试")
-        }
-        if let c = coordinated { readURL = c }
 
         let target = docs.appendingPathComponent(name)
         if readURL.standardizedFileURL.path == target.standardizedFileURL.path {
@@ -130,6 +141,23 @@ enum LocalModelImport {
         let total = (attrs[.size] as? NSNumber)?.int64Value ?? 0
         guard total > 0 else {
             return .failure(Failure(message: "「\(name)」是空文件（0 字节）。"))
+        }
+
+        // asCopy=true 时系统已把文件拷进 App 临时区（同一容器同一卷），直接 move 进 Documents：
+        // 不重复占一份空间，也没有第二次拷贝。失败才退回下面的分块拷贝。
+        if isTempCopy {
+            progress("正在把模型「\(name)」（\(LocalChatNet.fmtSize(total))）放进 Documents…", nil)
+            do {
+                if fm.fileExists(atPath: target.path) {
+                    try fm.removeItem(at: target)
+                }
+                try fm.moveItem(at: readURL, to: target)
+                VoiceJournal.line("模型导入完成（临时副本移入）：\(name) \(LocalChatNet.fmtSize(total)) → Documents/\(name)")
+                progress("模型已导入", 1.0)
+                return .success(name)
+            } catch {
+                VoiceJournal.line("模型导入：临时副本 move 失败（\(error.localizedDescription)），改走分块拷贝")
+            }
         }
 
         let avail = availableBytes(docs)
