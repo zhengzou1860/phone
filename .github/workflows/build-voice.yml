@@ -115,6 +115,162 @@ jobs:
             exit 1
           fi
 
+      - name: 自检文档正文提取（不通过不出包）
+        run: |
+          set +e
+          L=/tmp/dt/step.log
+          rm -rf /tmp/dt && mkdir -p /tmp/dt/src
+          ios=$(xcrun --sdk iphoneos --show-sdk-path)
+          echo "=== ios sdk = $ios ===" > $L
+          python3 - <<'PY' >> $L 2>&1
+          import zipfile, os
+          d = '/tmp/dt/src'
+          def add(name, files):
+              with zipfile.ZipFile(os.path.join(d, name), 'w', zipfile.ZIP_DEFLATED) as z:
+                  for fn, body in files.items():
+                      z.writestr(fn, body)
+          add('sample.docx', {
+              'word/document.xml': '<?xml version="1.0" encoding="UTF-8"?>'
+              '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+              '<w:body><w:p><w:r><w:t>DOCX 标题测试</w:t></w:r></w:p>'
+              '<w:p><w:r><w:t>第一段 hello</w:t></w:r></w:p></w:body></w:document>'
+          })
+          add('sample.odt', {
+              'content.xml': '<?xml version="1.0" encoding="UTF-8"?>'
+              '<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" '
+              'xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0">'
+              '<office:body><office:text><text:p>ODT 正文测试</text:p>'
+              '<text:p>第二段 ODT</text:p></office:text></office:body></office:document-content>'
+          })
+          add('sample.pptx', {
+              'ppt/slides/slide2.xml': '<?xml version="1.0" encoding="UTF-8"?>'
+              '<p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" '
+              'xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">'
+              '<p:cSld><p:spTree><p:sp><p:txBody><a:p><a:r><a:t>PPT 第二页文字</a:t></a:r></a:p>'
+              '</p:txBody></p:sp></p:spTree></p:cSld></p:sld>',
+              'ppt/slides/slide1.xml': '<?xml version="1.0" encoding="UTF-8"?>'
+              '<p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" '
+              'xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">'
+              '<p:cSld><p:spTree><p:sp><p:txBody><a:p><a:r><a:t>PPT 第一页文字</a:t></a:r></a:p>'
+              '</p:txBody></p:sp></p:spTree></p:cSld></p:sld>'
+          })
+          add('sample.xlsx', {
+              'xl/sharedStrings.xml': '<?xml version="1.0" encoding="UTF-8"?>'
+              '<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+              '<si><t>姓名</t></si><si><t>张三</t></si></sst>',
+              'xl/worksheets/sheet1.xml': '<?xml version="1.0" encoding="UTF-8"?>'
+              '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>'
+              '<row r="1"><c r="A1" t="s"><v>0</v></c><c r="B1" t="s"><v>1</v></c></row>'
+              '<row r="2"><c r="A2" t="inlineStr"><is><t>备注</t></is></c><c r="B2" t="str"><v>OK</v></c></row>'
+              '</sheetData></worksheet>'
+          })
+          open(os.path.join(d, 'sample.rtf'), 'w', encoding='utf-8').write(
+              r'{\rtf1\ansi\deff0 {\fonttbl {\f0 Helvetica;}}\f0 RTF text test\par Second line}')
+          open(os.path.join(d, 'old.doc'), 'wb').write(b'\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1' + b'legacy word bytes')
+          objs = [
+              b'<< /Type /Catalog /Pages 2 0 R >>',
+              b'<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+              b'<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 200] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>',
+          ]
+          stream = b'BT /F1 18 Tf 40 100 Td (PDF text test 123) Tj ET'
+          objs.append(b'<< /Length ' + str(len(stream)).encode() + b' >>\nstream\n' + stream + b'\nendstream')
+          objs.append(b'<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>')
+          out = bytearray(b'%PDF-1.4\n')
+          offs = [0]
+          for i, body in enumerate(objs, 1):
+              offs.append(len(out))
+              out += str(i).encode() + b' 0 obj\n' + body + b'\nendobj\n'
+          xref = len(out)
+          out += b'xref\n0 ' + str(len(objs) + 1).encode() + b'\n0000000000 65535 f \n'
+          for off in offs[1:]:
+              out += ('%010d 00000 n \n' % off).encode()
+          out += b'trailer\n<< /Size ' + str(len(objs) + 1).encode() + b' /Root 1 0 R >>\nstartxref\n' + str(xref).encode() + b'\n%%EOF\n'
+          open(os.path.join(d, 'sample.pdf'), 'wb').write(out)
+          PY
+          echo "=== gen rc=$? ===" >> $L
+          cat > /tmp/dt/main.swift <<'SW'
+          import Foundation
+          let dir = URL(fileURLWithPath: CommandLine.arguments[1])
+          var bad = 0
+          func check(_ file: String, expect: [String], maxChars: Int = 40000) -> DocExtractResult? {
+              let url = dir.appendingPathComponent(file)
+              let head = Data(((try? Data(contentsOf: url)) ?? Data()).prefix(8192))
+              let r = DocTextExtractor.extract(url: url, name: file, head: head, maxChars: maxChars)
+              if !r.error.isEmpty {
+                  print("FAIL \(file): error=\(r.error)")
+                  bad += 1
+                  return nil
+              }
+              for e in expect where !r.text.contains(e) {
+                  print("FAIL \(file): missing [\(e)] in [\(r.text)]")
+                  bad += 1
+                  return nil
+              }
+              if r.text.contains("<w:") || r.text.contains("<a:") || r.text.contains("&lt;") {
+                  print("FAIL \(file): leaked xml tags in [\(r.text)]")
+                  bad += 1
+                  return nil
+              }
+              print("OK \(file): \(r.text.count) chars")
+              return r
+          }
+          _ = check("sample.pdf", expect: ["PDF text test 123"])
+          _ = check("sample.docx", expect: ["DOCX 标题测试", "第一段 hello"])
+          _ = check("sample.odt", expect: ["ODT 正文测试", "第二段 ODT"])
+          if let p = check("sample.pptx", expect: ["PPT 第一页文字", "PPT 第二页文字"]) {
+              guard let a = p.text.range(of: "第一页"), let b = p.text.range(of: "第二页"), a.lowerBound < b.lowerBound else {
+                  print("FAIL sample.pptx: slide order wrong in [\(p.text)]")
+                  bad += 1
+                  exit(2)
+              }
+          }
+          _ = check("sample.xlsx", expect: ["姓名 | 张三", "备注 | OK"])
+          _ = check("sample.rtf", expect: ["RTF text test", "Second line"])
+          if let cut = check("sample.docx", expect: ["DOCX"], maxChars: 5) {
+              if !cut.truncated || cut.text.count > 5 {
+                  print("FAIL truncation: truncated=\(cut.truncated) chars=\(cut.text.count)")
+                  bad += 1
+              }
+          }
+          let old = dir.appendingPathComponent("old.doc")
+          let oldHead = Data(((try? Data(contentsOf: old)) ?? Data()).prefix(8192))
+          let oldR = DocTextExtractor.extract(url: old, name: "old.doc", head: oldHead, maxChars: 40000)
+          if oldR.error.isEmpty || !oldR.error.contains("另存为") {
+              print("FAIL old.doc: expected friendly legacy error, got [\(oldR.error)]")
+              bad += 1
+          } else {
+              print("OK old.doc: rejected with [\(oldR.error)]")
+          }
+          print("DT-BAD=\(bad)")
+          exit(bad == 0 ? 0 : 2)
+          SW
+          ZS="$GITHUB_WORKSPACE/app/SourcesVoice/ZipExtractor.swift"
+          DS="$GITHUB_WORKSPACE/app/SourcesVoice/DocTextExtractor.swift"
+          swiftc -typecheck -sdk "$ios" -target arm64-apple-ios15.0 "$ZS" "$DS" >> $L 2>&1
+          tc=$?
+          echo "=== iOS typecheck rc=$tc ===" >> $L
+          if [ "$tc" != "0" ]; then
+            cat $L
+            echo "文档提取 iOS 编译检查没过，不出 IPA"
+            exit 1
+          fi
+          swiftc -O -o /tmp/dt/dt_test "$ZS" "$DS" /tmp/dt/main.swift >> $L 2>&1
+          cr=$?
+          echo "=== swiftc(macos) rc=$cr ===" >> $L
+          if [ "$cr" != "0" ]; then
+            cat $L
+            echo "文档提取自检编译没过，不出 IPA"
+            exit 1
+          fi
+          /tmp/dt/dt_test /tmp/dt/src >> $L 2>&1
+          rc=$?
+          echo "=== dt_test rc=$rc ===" >> $L
+          cat $L
+          if [ "$rc" != "0" ]; then
+            echo "文档提取自检没过，不出 IPA"
+            exit 1
+          fi
+
       - name: 自检 MelFrontEnd（Swift 数值对拍，不过不出包）
         run: |
           set +e

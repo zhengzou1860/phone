@@ -1,4 +1,5 @@
 import Foundation
+import CoreFoundation
 import SwiftUI
 import PhotosUI
 import UIKit
@@ -66,16 +67,46 @@ enum ChatAttachIO {
     }
 
     /// 只看内容不看扩展名：前 8192 字节里有 0、或者解出来的替换字符超过 2%，就当二进制拒收。
-    /// 和网页 sniffText 同一条判据（index.html:1068）。
+    /// 和网页 sniffText 同一条判据（index.html:1068）；额外认 UTF-16 BOM 与 GB18030（Windows 记事本/日志常见）。
     static func sniff(_ data: Data) -> String? {
+        if data.count >= 2 {
+            let a = data[data.startIndex]
+            let b = data[data.startIndex + 1]
+            if (a == 0xFF && b == 0xFE) || (a == 0xFE && b == 0xFF) {
+                return String(data: data, encoding: .utf16)
+            }
+        }
+        if data.count >= 3 && data[data.startIndex] == 0xEF && data[data.startIndex + 1] == 0xBB && data[data.startIndex + 2] == 0xBF {
+            return String(decoding: data.dropFirst(3), as: UTF8.self)
+        }
         let head = data.prefix(8192)
         if head.contains(0) { return nil }
         let text = String(decoding: data, as: UTF8.self)
         let scan = text.prefix(8192)
         guard !scan.isEmpty else { return text }
         let bad = scan.filter { $0 == "\u{FFFD}" }.count
-        if Double(bad) > Double(scan.count) * 0.02 { return nil }
-        return text
+        if Double(bad) <= Double(scan.count) * 0.02 { return text }
+        let gbEnc = String.Encoding(rawValue: CFStringConvertEncodingToNSStringEncoding(
+            CFStringEncoding(CFStringEncodings.GB_18030_2000.rawValue)))
+        if let gb = String(data: data, encoding: gbEnc) {
+            let gbScan = gb.prefix(8192)
+            let ctrl = gbScan.filter { ch in
+                if ch == "\u{FFFD}" { return true }
+                if let a = ch.asciiValue { return a < 0x20 && a != 0x0A && a != 0x0D && a != 0x09 }
+                return false
+            }.count
+            if Double(ctrl) <= Double(gbScan.count) * 0.02 { return gb }
+        }
+        return nil
+    }
+
+    static func textRoom(name: String, pending: [ChatAttach]) -> (cap: Int, note: String) {
+        let used = pending.filter { $0.kind == "text" }.reduce(0) { $0 + $1.chars }
+        let room = msgMaxChars - used
+        if room <= 0 {
+            return (0, "\(name)：这条消息的文件已塞满 \(msgMaxChars / 1000)K 字符，先发出去或减几个")
+        }
+        return (min(fileMaxChars, room), "")
     }
 
     /// 选进来一个文件。`pending` 是这条消息已经挂上的附件（算 200K 字符的余量要用）。
@@ -93,6 +124,18 @@ enum ChatAttachIO {
         guard let fh = try? FileHandle(forReadingFrom: url) else { return (nil, "\(name)：读不出来") }
         defer { try? fh.close() }
         guard let raw = try? fh.read(upToCount: fileMaxBytes) else { return (nil, "\(name)：读不出来") }
+        let head = Data(raw.prefix(8192))
+        if DocTextExtractor.handles(name: name, head: head) {
+            let room = textRoom(name: name, pending: pending)
+            if room.cap <= 0 { return (nil, room.note) }
+            let r = DocTextExtractor.extract(url: url, name: name, head: head, maxChars: room.cap)
+            if !r.error.isEmpty {
+                VoiceJournal.line("附件（文档）\(name) 拒收：\(r.error)")
+                return (nil, r.error)
+            }
+            return fromExtractedText(r.text, name: name, size: size, pending: pending,
+                                     label: r.label, truncated: r.truncated)
+        }
         return fromText(raw, name: name, size: size, pending: pending)
     }
 
@@ -142,25 +185,36 @@ enum ChatAttachIO {
 
     static func fromText(_ raw: Data, name: String, size: Int, pending: [ChatAttach]) -> (ChatAttach?, String) {
         guard let text0 = sniff(raw) else {
-            return (nil, "\(name)：不像文本（有 0 字节或解不出 UTF-8），已拒收")
+            return (nil, "\(name)：不像文本（有 0 字节或解不出 UTF-8 / GB18030），已拒收")
         }
+        return makeTextAttach(text0, name: name, size: size, pending: pending,
+                              label: "文本", truncated: size > fileMaxBytes)
+    }
+
+    static func fromExtractedText(_ text: String, name: String, size: Int, pending: [ChatAttach],
+                                  label: String, truncated: Bool) -> (ChatAttach?, String) {
+        return makeTextAttach(text, name: name, size: size, pending: pending,
+                              label: label, truncated: truncated)
+    }
+
+    private static func makeTextAttach(_ text0: String, name: String, size: Int, pending: [ChatAttach],
+                                       label: String, truncated: Bool) -> (ChatAttach?, String) {
+        let room = textRoom(name: name, pending: pending)
+        if room.cap <= 0 { return (nil, room.note) }
         var text = text0
-        var truncated = size > fileMaxBytes
-        let used = pending.filter { $0.kind == "text" }.reduce(0) { $0 + $1.chars }
-        let room = msgMaxChars - used
-        if room <= 0 {
-            return (nil, "\(name)：这条消息的文件已塞满 \(msgMaxChars / 1000)K 字符，先发出去或减几个")
+        var cut = truncated
+        if text.count > room.cap {
+            text = String(text.prefix(room.cap))
+            cut = true
         }
-        let cap = min(fileMaxChars, room)
-        if text.count > cap {
-            text = String(text.prefix(cap))
-            truncated = true
+        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return (nil, "\(name)：里面没有可读的文字")
         }
         var a = ChatAttach(kind: "text", name: name, size: size)
         a.text = text
         a.chars = text.count
-        a.truncated = truncated
-        VoiceJournal.line("附件（文本）\(name) \(size / 1024) KB → \(a.chars) 字\(truncated ? "（截断）" : "")")
+        a.truncated = cut
+        VoiceJournal.line("附件（\(label)）\(name) \(size / 1024) KB → \(a.chars) 字\(cut ? "（截断）" : "")")
         return (a, "")
     }
 
