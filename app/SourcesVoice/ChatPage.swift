@@ -579,151 +579,6 @@ struct ChatPage: View {
 
     private var inputBar: some View {
         VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 8) {
-                Text("模型来源")
-                    .font(.system(size: 12))
-                    .foregroundColor(muted)
-                Picker("模型来源", selection: $source) {
-                    Text("电脑（局域网）").tag("lan")
-                    Text("手机本机（离线）").tag("local")
-                }
-                .pickerStyle(.segmented)
-                .disabled(busy || rewriter.running)
-            }
-            if isLocal {
-                localPanel
-            } else {
-                // 网页和代理在同一台电脑上，所以那边没有这一行；手机必须自己说电脑在哪
-                HStack(spacing: 8) {
-                    Text("电脑")
-                        .font(.system(size: 12))
-                        .foregroundColor(muted)
-                    TextField("http://192.168.31.99:8000", text: $server)
-                        .font(.system(size: 13))
-                        .foregroundColor(fg)
-                        .autocapitalization(.none)
-                        .disableAutocorrection(true)
-                        .focused($focus, equals: .server)
-                        .submitLabel(.done)
-                        .onSubmit { hideKeyboard() }
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 6)
-                        .background(bg)
-                        .overlay(RoundedRectangle(cornerRadius: 6).stroke(edge, lineWidth: 1))
-                        .onChange(of: server) {
-                            UserDefaults.standard.set(server, forKey: "aiServerURL")
-                        }
-                    Button("测试") { Task { await reloadModels() } }
-                        .font(.system(size: 13))
-                        .foregroundColor(accent)
-                        .buttonStyle(.plain)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 6)
-                        .overlay(RoundedRectangle(cornerRadius: 6).stroke(edge, lineWidth: 1))
-                }
-            }
-
-            WrapRow(spacing: 8) {
-                Menu {
-                    if isLocal {
-                        if localModels.isEmpty {
-                            Button("没找到 .gguf 模型") {}
-                        } else {
-                            ForEach(localModels) { m in
-                                Button(m.name + (m.isDefault ? "（推荐）" : " · \(LocalChatNet.fmtSize(m.bytes))")) {
-                                    pickLocalModel(m)
-                                }
-                            }
-                        }
-                    } else {
-                        ForEach(Array(models.enumerated()), id: \.offset) { _, m in
-                            Button(m.name + m.tag) { pickModel(m.name) }
-                        }
-                    }
-                } label: {
-                    HStack(spacing: 4) {
-                        Text(isLocal ? localModelLabel : modelLabel)
-                            .font(.system(size: 13))
-                            .foregroundColor(fg)
-                            .lineLimit(1)
-                        Image(systemName: "chevron.down")
-                            .font(.system(size: 10))
-                            .foregroundColor(muted)
-                    }
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 6)
-                    .background(bg)
-                    .overlay(RoundedRectangle(cornerRadius: 6).stroke(edge, lineWidth: 1))
-                }
-                .disabled(isLocal && localModels.isEmpty)
-                check("Stream", on: streamOn) { streamOn.toggle() }
-                if isLocal {
-                    Text("思考/联网：本机模式关闭")
-                        .font(.system(size: 11))
-                        .foregroundColor(muted)
-                } else {
-                    check("思考", on: thinkOn) { thinkOn.toggle() }
-                    check("🔍 联网", on: webOn) { webOn.toggle() }
-                }
-                pickBtn("📎 附件") { attachPick = .files }
-                pickBtn("🖼 相册") {
-                    if isLocal {
-                        netNote = "手机本机模式不支持图片附件（离线模型不能读图）：切回「电脑」，或直接发文字/文本/文档/PDF 文件。"
-                    } else {
-                        attachPick = .album
-                    }
-                }
-                pickBtn("粘贴") { pasteAttach() }
-                Button {
-                    showSamples = true
-                } label: {
-                    Text("音色：\(sampleName)")
-                        .font(.system(size: 13))
-                        .foregroundColor(pickedID == nil ? orange : muted)
-                }
-                .buttonStyle(.plain)
-                .padding(.horizontal, 10)
-                .padding(.vertical, 5)
-                .overlay(RoundedRectangle(cornerRadius: 6)
-                    .stroke(style: StrokeStyle(lineWidth: 1, dash: [4, 3]))
-                    .foregroundColor(pickedID == nil ? orange : edge))
-                check("语音回复", on: voiceOn) {
-                    voiceOn.toggle()
-                    UserDefaults.standard.set(voiceOn, forKey: "chatVoiceOn")
-                    VoiceJournal.line("语音回复开关 → \(voiceOn)")
-                }
-                Button("＋ 新开会话") {
-                    if feed.contains(where: { $0.role == "user" }) || !pend.isEmpty { confirmNew = true } else { newSession() }
-                }
-                .font(.system(size: 13))
-                .foregroundColor(muted)
-                .buttonStyle(.plain)
-                .padding(.horizontal, 10)
-                .padding(.vertical, 5)
-                .overlay(RoundedRectangle(cornerRadius: 6)
-                    .stroke(style: StrokeStyle(lineWidth: 1, dash: [4, 3]))
-                    .foregroundColor(edge))
-            }
-
-            // 网页没有这一行。和主页面 ①④ 那档是同一个 PlayController.rate（TimePitch：只改时长、
-            // 音高钉死 0 音分），存同一个 UserDefaults 键 ⇒ 在这儿调完退出去还是这个数，
-            // 正在响的那条也当场跟着变，不用停了重播。气泡上的「播放」同样吃这一档。
-            HStack(spacing: 8) {
-                Text(String(format: "语速 %.2f×", player.rate))
-                    .font(.system(size: 12))
-                    .foregroundColor(muted)
-                    .frame(width: 78, alignment: .leading)
-                Slider(value: $player.rate, in: 0.5...2.0, step: 0.05)
-                    .tint(accent)
-                Button("原速") { player.rate = 1.0 }
-                    .font(.system(size: 12))
-                    .foregroundColor(muted)
-                    .buttonStyle(.plain)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 3)
-                    .overlay(RoundedRectangle(cornerRadius: 5).stroke(edge, lineWidth: 1))
-            }
-
             // 待发附件条（网页 attachRow）：图 64 pt 缩略图带 ✕，文件一格名字＋大小＋字数
             if !pend.isEmpty {
                 WrapRow(spacing: 8) {
@@ -737,41 +592,33 @@ struct ChatPage: View {
                 }
             }
 
-            if webOn && !isLocal {
-                Text("联网：查不查由模型决定 · 一次回答最多 3 个回合，每次搜索后重新排队 · 结果来自必应中文网页")
-                    .font(.system(size: 11))
-                    .foregroundColor(muted)
-            }
-            if pend.contains(where: { $0.kind == "image" }) {
-                if isLocal {
-                    Text("手机本机模式不支持图片附件（离线模型不能读图）：先把图去掉，或切回「电脑」。")
-                        .font(.system(size: 11))
-                        .foregroundColor(orange)
-                } else if let v = visionNote {
-                    Text(v)
-                        .font(.system(size: 11))
-                        .foregroundColor(orange)
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 8) {
+                    Text("默认提示词")
+                        .font(.system(size: 12))
+                        .foregroundColor(muted)
+                    Spacer(minLength: 0)
+                    if !sysPrompt.isEmpty {
+                        Button("清空") {
+                            sysPrompt = ""
+                            UserDefaults.standard.removeObject(forKey: "chatSystemPrompt")
+                        }
+                        .font(.system(size: 12))
+                        .foregroundColor(muted)
+                        .buttonStyle(.plain)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .overlay(RoundedRectangle(cornerRadius: 5).stroke(edge, lineWidth: 1))
+                    }
                 }
-            }
-            if isLocal { rewritePanel }
-            if voiceOn && pickedID == nil {
-                Text("语音回复开着，但音色还没挑 ⇒ 回答只出文字。点上面「音色」挑一条样本。")
-                    .font(.system(size: 11))
-                    .foregroundColor(orange)
-            }
-
-            HStack(alignment: .top, spacing: 8) {
-                Text("默认提示词")
-                    .font(.system(size: 12))
-                    .foregroundColor(muted)
-                    .padding(.top, 7)
                 TextField("可选：设定角色、回答字数等要求（如「你是严谨的编辑，每次回答不超过 300 字」），随每条消息一起发送", text: $sysPrompt, axis: .vertical)
                     .font(.system(size: 13))
-                    .lineLimit(1...4)
+                    .lineLimit(3...8)
                     .foregroundColor(fg)
                     .focused($focus, equals: .prompt)
                     .padding(.horizontal, 10)
-                    .padding(.vertical, 7)
+                    .padding(.vertical, 8)
+                    .frame(minHeight: 78, maxHeight: 200, alignment: .topLeading)
                     .background(bg)
                     .overlay(RoundedRectangle(cornerRadius: 6).stroke(edge, lineWidth: 1))
                     .submitLabel(.done)
@@ -779,28 +626,17 @@ struct ChatPage: View {
                     .onChange(of: sysPrompt) {
                         UserDefaults.standard.set(sysPrompt, forKey: "chatSystemPrompt")
                     }
-                if !sysPrompt.isEmpty {
-                    Button("清空") {
-                        sysPrompt = ""
-                        UserDefaults.standard.removeObject(forKey: "chatSystemPrompt")
-                    }
-                    .font(.system(size: 12))
-                    .foregroundColor(muted)
-                    .buttonStyle(.plain)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 5)
-                    .overlay(RoundedRectangle(cornerRadius: 5).stroke(edge, lineWidth: 1))
-                }
             }
 
             HStack(alignment: .bottom, spacing: 8) {
                 TextField("发送消息...", text: $draft, axis: .vertical)
                     .font(.system(size: 14))
                     .lineSpacing(5)
+                    .lineLimit(4...12)
                     .foregroundColor(fg)
                     .focused($focus, equals: .draft)
                     .padding(10)
-                    .frame(minHeight: 44, maxHeight: 160)
+                    .frame(minHeight: 104, maxHeight: 240, alignment: .topLeading)
                     .background(bg)
                     .overlay(RoundedRectangle(cornerRadius: 8).stroke(edge, lineWidth: 1))
                     .submitLabel(.send)
@@ -822,7 +658,186 @@ struct ChatPage: View {
                     .textSelection(.enabled)
             }
 
-            // 网页那边是两个 <details>，标题和内容都照搬，不合成一个
+            if pend.contains(where: { $0.kind == "image" }) {
+                if isLocal {
+                    Text("手机本机模式不支持图片附件（离线模型不能读图）：先把图去掉，或切回「电脑」。")
+                        .font(.system(size: 11))
+                        .foregroundColor(orange)
+                } else if let v = visionNote {
+                    Text(v)
+                        .font(.system(size: 11))
+                        .foregroundColor(orange)
+                }
+            }
+            if voiceOn && pickedID == nil {
+                Text("语音回复开着，但音色还没挑 ⇒ 回答只出文字。展开「设置与选项」挑一条音色样本。")
+                    .font(.system(size: 11))
+                    .foregroundColor(orange)
+            }
+
+            DisclosureGroup {
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack(spacing: 8) {
+                        Text("模型来源")
+                            .font(.system(size: 12))
+                            .foregroundColor(muted)
+                        Picker("模型来源", selection: $source) {
+                            Text("电脑（局域网）").tag("lan")
+                            Text("手机本机（离线）").tag("local")
+                        }
+                        .pickerStyle(.segmented)
+                        .disabled(busy || rewriter.running)
+                    }
+                    if isLocal {
+                        localPanel
+                    } else {
+                        // 网页和代理在同一台电脑上，所以那边没有这一行；手机必须自己说电脑在哪
+                        HStack(spacing: 8) {
+                            Text("电脑")
+                                .font(.system(size: 12))
+                                .foregroundColor(muted)
+                            TextField("http://192.168.31.99:8000", text: $server)
+                                .font(.system(size: 13))
+                                .foregroundColor(fg)
+                                .autocapitalization(.none)
+                                .disableAutocorrection(true)
+                                .focused($focus, equals: .server)
+                                .submitLabel(.done)
+                                .onSubmit { hideKeyboard() }
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 6)
+                                .background(bg)
+                                .overlay(RoundedRectangle(cornerRadius: 6).stroke(edge, lineWidth: 1))
+                                .onChange(of: server) {
+                                    UserDefaults.standard.set(server, forKey: "aiServerURL")
+                                }
+                            Button("测试") { Task { await reloadModels() } }
+                                .font(.system(size: 13))
+                                .foregroundColor(accent)
+                                .buttonStyle(.plain)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 6)
+                                .overlay(RoundedRectangle(cornerRadius: 6).stroke(edge, lineWidth: 1))
+                        }
+                    }
+
+                    WrapRow(spacing: 8) {
+                        Menu {
+                            if isLocal {
+                                if localModels.isEmpty {
+                                    Button("没找到 .gguf 模型") {}
+                                } else {
+                                    ForEach(localModels) { m in
+                                        Button(m.name + (m.isDefault ? "（推荐）" : " · \(LocalChatNet.fmtSize(m.bytes))")) {
+                                            pickLocalModel(m)
+                                        }
+                                    }
+                                }
+                            } else {
+                                ForEach(Array(models.enumerated()), id: \.offset) { _, m in
+                                    Button(m.name + m.tag) { pickModel(m.name) }
+                                }
+                            }
+                        } label: {
+                            HStack(spacing: 4) {
+                                Text(isLocal ? localModelLabel : modelLabel)
+                                    .font(.system(size: 13))
+                                    .foregroundColor(fg)
+                                    .lineLimit(1)
+                                Image(systemName: "chevron.down")
+                                    .font(.system(size: 10))
+                                    .foregroundColor(muted)
+                            }
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(bg)
+                            .overlay(RoundedRectangle(cornerRadius: 6).stroke(edge, lineWidth: 1))
+                        }
+                        .disabled(isLocal && localModels.isEmpty)
+                        check("Stream", on: streamOn) { streamOn.toggle() }
+                        if isLocal {
+                            Text("思考/联网：本机模式关闭")
+                                .font(.system(size: 11))
+                                .foregroundColor(muted)
+                        } else {
+                            check("思考", on: thinkOn) { thinkOn.toggle() }
+                            check("🔍 联网", on: webOn) { webOn.toggle() }
+                        }
+                        pickBtn("📎 附件") { attachPick = .files }
+                        pickBtn("🖼 相册") {
+                            if isLocal {
+                                netNote = "手机本机模式不支持图片附件（离线模型不能读图）：切回「电脑」，或直接发文字/文本/文档/PDF 文件。"
+                            } else {
+                                attachPick = .album
+                            }
+                        }
+                        pickBtn("粘贴") { pasteAttach() }
+                        Button {
+                            showSamples = true
+                        } label: {
+                            Text("音色：\(sampleName)")
+                                .font(.system(size: 13))
+                                .foregroundColor(pickedID == nil ? orange : muted)
+                        }
+                        .buttonStyle(.plain)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .overlay(RoundedRectangle(cornerRadius: 6)
+                            .stroke(style: StrokeStyle(lineWidth: 1, dash: [4, 3]))
+                            .foregroundColor(pickedID == nil ? orange : edge))
+                        check("语音回复", on: voiceOn) {
+                            voiceOn.toggle()
+                            UserDefaults.standard.set(voiceOn, forKey: "chatVoiceOn")
+                            VoiceJournal.line("语音回复开关 → \(voiceOn)")
+                        }
+                        Button("＋ 新开会话") {
+                            if feed.contains(where: { $0.role == "user" }) || !pend.isEmpty { confirmNew = true } else { newSession() }
+                        }
+                        .font(.system(size: 13))
+                        .foregroundColor(muted)
+                        .buttonStyle(.plain)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .overlay(RoundedRectangle(cornerRadius: 6)
+                            .stroke(style: StrokeStyle(lineWidth: 1, dash: [4, 3]))
+                            .foregroundColor(edge))
+                    }
+
+                    // 网页没有这一行。和主页面 ①④ 那档是同一个 PlayController.rate（TimePitch：只改时长、
+                    // 音高钉死 0 音分），存同一个 UserDefaults 键 ⇒ 在这儿调完退出去还是这个数，
+                    // 正在响的那条也当场跟着变，不用停了重播。气泡上的「播放」同样吃这一档。
+                    HStack(spacing: 8) {
+                        Text(String(format: "语速 %.2f×", player.rate))
+                            .font(.system(size: 12))
+                            .foregroundColor(muted)
+                            .frame(width: 78, alignment: .leading)
+                        Slider(value: $player.rate, in: 0.5...2.0, step: 0.05)
+                            .tint(accent)
+                        Button("原速") { player.rate = 1.0 }
+                            .font(.system(size: 12))
+                            .foregroundColor(muted)
+                            .buttonStyle(.plain)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .overlay(RoundedRectangle(cornerRadius: 5).stroke(edge, lineWidth: 1))
+                    }
+
+                    if webOn && !isLocal {
+                        Text("联网：查不查由模型决定 · 一次回答最多 3 个回合，每次搜索后重新排队 · 结果来自必应中文网页")
+                            .font(.system(size: 11))
+                            .foregroundColor(muted)
+                    }
+                    if isLocal { rewritePanel }
+                }
+                .padding(.top, 6)
+            } label: {
+                Text("设置与选项 · \(isLocal ? "手机本机" : "电脑") · \(isLocal ? localModelLabel : modelLabel) · 音色 \(sampleName)")
+                    .font(.system(size: 12))
+                    .foregroundColor(muted)
+                    .lineLimit(1)
+            }
+            .tint(muted)
+
             DisclosureGroup {
                 VStack(alignment: .leading, spacing: 6) {
                     Text("附件：「📎 附件」什么文件都能选（一次可多选），「🖼 相册」直接挑照片（不用先存到「文件」），「粘贴」接住截图。图片按 base64 随消息发出（OpenAI 的 image_url 多模态格式）；文本、代码、日志、CSV 读成字符串，PDF、Word(.docx)、ODT、PPTX、XLSX、RTF 会先在本机抽出正文，再以围栏代码块并进同一条消息，模型看到的就是一段文字。真正的二进制文件、扫描版 PDF（无文字层）、旧版 .doc/.wps，或带密码的 PDF 会明说原因并拒收，不做半截注入。")
@@ -832,22 +847,9 @@ struct ChatPage: View {
                     Text("复制：回答下面「复制」拿的是原始文字（不含排队提示和来源链接），开了思考的多一个「复制思考」。")
                     Text("会话：消息连同附件正文存在这台手机的 Documents/chat_feed.json 里，重开 app 接着问；副本太大时图片只留名字和大小（那种图重开后发不出去，气泡上会写明）。「＋ 新开会话」把消息、待发附件、已经念出来的语音文件和这份副本一起清掉，不可恢复。")
                     Text("语音（网页没有这一项）：走的就是 ④ 那条链 —— 系统朗读 → ②③④ 换成你挑的音色。所以一条回答念出来要等它载图（几十秒），长答复按片落盘、边转边写；系统嗓音和音高两个旋钮在主页面、和 ④ 共用。链子两边共用一套，⑥ 在念时主页面那四条不给按，反过来也一样。")
-                    Text("语速（网页没有这一项）：上面那一行 0.5–2.0×，和主页面 ①④ 那档是同一个值，调一次三处都跟着，重开 app 也记得。走 TimePitch：只有时长变、音高钉死不动（不是磁带快进那种越放越尖）。正在响的那条当场跟着变，气泡上的「播放」也吃这一档；「原速」回 1.00×。")
+                    Text("语速（网页没有这一项）：设置里那一行 0.5–2.0×，和主页面 ①④ 那档是同一个值，调一次三处都跟着，重开 app 也记得。走 TimePitch：只有时长变、音高钉死不动（不是磁带快进那种越放越尖）。正在响的那条当场跟着变，气泡上的「播放」也吃这一档；「原速」回 1.00×。")
                     Text("键盘：点「发送」、按键盘上的「发送」，或点键盘上方「完成」都会收起；打到一半想看看上面的对话，往下拖或点一下对话区空白也能把它带走。电脑地址和默认提示词那两栏按「完成」收。")
-                }
-                .font(.system(size: 11))
-                .foregroundColor(muted)
-                .padding(.top, 6)
-            } label: {
-                Text("附件、复制与会话说明")
-                    .font(.system(size: 12))
-                    .foregroundColor(muted)
-            }
-            .tint(muted)
-
-            DisclosureGroup {
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("勾「🔍 联网」只影响这一条请求：它带上代理的非标准开关 web_search: true，代理把一个 web_search 工具交给模型，查不查、查什么词都由模型自己决定。模型要查时代理去抓一次结果（标题＋链接＋摘要）再喂回去让它继续作答；它觉得不用查就直接回答，不会多花一次搜索。")
+                    Text("联网问答：勾「🔍 联网」只影响这一条请求：它带上代理的非标准开关 web_search: true，代理把一个 web_search 工具交给模型，查不查、查什么词都由模型自己决定。模型要查时代理去抓一次结果（标题＋链接＋摘要）再喂回去让它继续作答；它觉得不用查就直接回答，不会多花一次搜索。")
                     Text("开关在转发前会被摘掉，后端看不到这个参数；不勾选时请求仍然是原来的字节级直连转发，其他客户端（aider、Qoder、Continue）从不发这个开关，完全不受影响。")
                     Text("搜索源是 cn.bing.com 的网页结果，没有 API key，也没法保证页面不改版。抓不到时会明确告诉模型「这次没查到」，让它照实说不知道，而不是拿记忆顶替 —— 所以带来源编号的回答里，[1] 就是气泡下方列出的第 1 条链接。")
                     Text("代价：一次回答最多 3 个模型回合，回合之间代理会先归还显存槽位（搜索那几秒不霸占显卡，但下一个回合要重新排队）。长答复因此比纯本地多花几十秒。")
@@ -856,7 +858,7 @@ struct ChatPage: View {
                 .foregroundColor(muted)
                 .padding(.top, 6)
             } label: {
-                Text("联网问答说明")
+                Text("使用说明（附件、复制、会话、联网）")
                     .font(.system(size: 12))
                     .foregroundColor(muted)
             }
@@ -973,9 +975,9 @@ struct ChatPage: View {
                 .font(.system(size: 10))
                 .foregroundColor(muted)
                 .textSelection(.enabled)
-            Text("推荐文件名 \(LocalChatNet.defaultModelName)（约 1.1 GB）。本机离线推理、不联网；首次发送才加载，变声模型照常留在内存里。")
-                .font(.system(size: 10))
-                .foregroundColor(muted)
+            HelpFold("本机模型说明") {
+                Text("推荐文件名 \(LocalChatNet.defaultModelName)（约 1.1 GB）。本机离线推理、不联网；首次发送才加载，变声模型照常留在内存里。")
+            }
         }
     }
 
@@ -1038,9 +1040,9 @@ struct ChatPage: View {
                     .disabled(localModel == nil || busy || pendingTextAttaches.isEmpty)
                 } else {
                     rewriteStartButtons
-                    Text("改写会按段落切片、顺序逐段请求，每完成一段追加写入 Documents/rewrite_…txt；中途可停可续，不会并发发多个请求。")
-                        .font(.system(size: 10))
-                        .foregroundColor(muted)
+                    HelpFold("改写说明") {
+                        Text("改写会按段落切片、顺序逐段请求，每完成一段追加写入 Documents/rewrite_…txt；中途可停可续，不会并发发多个请求。")
+                    }
                 }
             }
             .padding(8)
@@ -1390,9 +1392,9 @@ struct ChatPage: View {
                             VoiceJournal.line("聊天音色 → 样本「\(s.info.name)」（\(s.id)）")
                         }
                     }
-                    Text("和主页面「样本清单」是同一个选择：在这儿挑完，①④⑤ 也跟着用这条。")
-                        .font(.system(size: 11))
-                        .foregroundColor(muted)
+                    HelpFold("音色选择说明") {
+                        Text("和主页面「样本清单」是同一个选择：在这儿挑完，①④⑤ 也跟着用这条。")
+                    }
                 }
                 .padding(20)
             }
