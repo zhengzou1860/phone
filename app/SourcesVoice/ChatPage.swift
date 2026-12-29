@@ -191,6 +191,17 @@ struct ChatPage: View {
     @State private var scrollTick = 0
     @State private var tickGen = 0
     @State private var loaded = false
+    // 模型来源：lan = 电脑（局域网，默认）；local = 手机本机（离线 GGUF）
+    @State private var source = UserDefaults.standard.string(forKey: "chatModelSource") ?? "lan"
+    @State private var localModels: [LocalModel] = []
+    @State private var localModelName = UserDefaults.standard.string(forKey: "chatLocalModelName") ?? ""
+    @State private var localNctx: Int = UserDefaults.standard.integer(forKey: "chatLocalNCtx") == 4096 ? 4096 : 2048
+    @State private var localStatus = "还没检查本机模型"
+    @State private var localLoadedNote = ""
+    @State private var modelImporting = false
+    @State private var modelImportText = ""
+    @State private var modelImportFrac: Double? = nil
+    @StateObject private var rewriter = LocalRewriteRunner()
     @Environment(\.openURL) private var openURL
 
     /// 两个输入框各是谁在响。不接这一根的话，点「发送」之后键盘没有任何人收 ——
@@ -235,13 +246,28 @@ struct ChatPage: View {
             if !loaded {
                 loaded = true
                 load()
-                VoiceJournal.line("聊天页已打开：地址 \(server)／音色 \(sampleName)／语音回复 \(voiceOn)")
+                VoiceJournal.line("聊天页已打开：来源 \(source == "local" ? "手机本机" : "电脑")／地址 \(server)／本机模型 \(localModelName)／音色 \(sampleName)／语音回复 \(voiceOn)")
             }
-            Task { await reloadModels() }
+            if isLocal { scanLocalModels() } else { Task { await reloadModels() } }
+        }
+        .onChange(of: source) {
+            UserDefaults.standard.set(source, forKey: "chatModelSource")
+            if source == "local" {
+                webOn = false
+                models = []
+                netNote = ""
+                VoiceJournal.line("聊天模型来源 → 手机本机（离线）")
+                scanLocalModels()
+            } else {
+                LocalChatNet.unload()
+                localLoadedNote = ""
+                VoiceJournal.line("聊天模型来源 → 电脑（局域网）")
+                Task { await reloadModels() }
+            }
         }
         // 网页是 20 s 轮一次模型清单：后端加载好了、或者换了个模型，这边不用重开页面
         .onReceive(Timer.publish(every: 20, on: .main, in: .common).autoconnect()) { _ in
-            if !busy { Task { await reloadModels() } }
+            if !busy && !isLocal { Task { await reloadModels() } }
         }
         .sheet(isPresented: $showSamples) { sampleSheet }
         .fullScreenCover(item: $attachPick) { attachPage($0) }
@@ -260,14 +286,14 @@ struct ChatPage: View {
                 .foregroundColor(fg)
             Spacer(minLength: 8)
             Circle()
-                .fill(models.isEmpty ? red : green)
+                .fill(isLocal ? localHeaderColor : (models.isEmpty ? red : green))
                 .frame(width: 8, height: 8)
-            Text(server.isEmpty ? "没填地址" : ChatNet.normalized(server))
+            Text(isLocal ? localHeaderText : (server.isEmpty ? "没填地址" : ChatNet.normalized(server)))
                 .font(.system(size: 12))
                 .foregroundColor(muted)
                 .lineLimit(1)
                 .frame(maxWidth: 150, alignment: .trailing)
-            Button("关闭") { onClose() }
+            Button("关闭") { closeChat() }
                 .font(.system(size: 13))
                 .foregroundColor(accent)
         }
@@ -530,43 +556,70 @@ struct ChatPage: View {
 
     private var inputBar: some View {
         VStack(alignment: .leading, spacing: 8) {
-            // 网页和代理在同一台电脑上，所以那边没有这一行；手机必须自己说电脑在哪
             HStack(spacing: 8) {
-                Text("电脑")
+                Text("模型来源")
                     .font(.system(size: 12))
                     .foregroundColor(muted)
-                TextField("http://192.168.31.99:8000", text: $server)
-                    .font(.system(size: 13))
-                    .foregroundColor(fg)
-                    .autocapitalization(.none)
-                    .disableAutocorrection(true)
-                    .focused($focus, equals: .server)
-                    .submitLabel(.done)
-                    .onSubmit { focus = nil }
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 6)
-                    .background(bg)
-                    .overlay(RoundedRectangle(cornerRadius: 6).stroke(edge, lineWidth: 1))
-                    .onChange(of: server) {
-                        UserDefaults.standard.set(server, forKey: "aiServerURL")
-                    }
-                Button("测试") { Task { await reloadModels() } }
-                    .font(.system(size: 13))
-                    .foregroundColor(accent)
-                    .buttonStyle(.plain)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 6)
-                    .overlay(RoundedRectangle(cornerRadius: 6).stroke(edge, lineWidth: 1))
+                Picker("模型来源", selection: $source) {
+                    Text("电脑（局域网）").tag("lan")
+                    Text("手机本机（离线）").tag("local")
+                }
+                .pickerStyle(.segmented)
+                .disabled(busy || rewriter.running)
+            }
+            if isLocal {
+                localPanel
+            } else {
+                // 网页和代理在同一台电脑上，所以那边没有这一行；手机必须自己说电脑在哪
+                HStack(spacing: 8) {
+                    Text("电脑")
+                        .font(.system(size: 12))
+                        .foregroundColor(muted)
+                    TextField("http://192.168.31.99:8000", text: $server)
+                        .font(.system(size: 13))
+                        .foregroundColor(fg)
+                        .autocapitalization(.none)
+                        .disableAutocorrection(true)
+                        .focused($focus, equals: .server)
+                        .submitLabel(.done)
+                        .onSubmit { focus = nil }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(bg)
+                        .overlay(RoundedRectangle(cornerRadius: 6).stroke(edge, lineWidth: 1))
+                        .onChange(of: server) {
+                            UserDefaults.standard.set(server, forKey: "aiServerURL")
+                        }
+                    Button("测试") { Task { await reloadModels() } }
+                        .font(.system(size: 13))
+                        .foregroundColor(accent)
+                        .buttonStyle(.plain)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .overlay(RoundedRectangle(cornerRadius: 6).stroke(edge, lineWidth: 1))
+                }
             }
 
             WrapRow(spacing: 8) {
                 Menu {
-                    ForEach(Array(models.enumerated()), id: \.offset) { _, m in
-                        Button(m.name + m.tag) { pickModel(m.name) }
+                    if isLocal {
+                        if localModels.isEmpty {
+                            Button("没找到 .gguf 模型") {}
+                        } else {
+                            ForEach(localModels) { m in
+                                Button(m.name + (m.isDefault ? "（推荐）" : " · \(LocalChatNet.fmtSize(m.bytes))")) {
+                                    pickLocalModel(m)
+                                }
+                            }
+                        }
+                    } else {
+                        ForEach(Array(models.enumerated()), id: \.offset) { _, m in
+                            Button(m.name + m.tag) { pickModel(m.name) }
+                        }
                     }
                 } label: {
                     HStack(spacing: 4) {
-                        Text(modelLabel)
+                        Text(isLocal ? localModelLabel : modelLabel)
                             .font(.system(size: 13))
                             .foregroundColor(fg)
                             .lineLimit(1)
@@ -579,11 +632,24 @@ struct ChatPage: View {
                     .background(bg)
                     .overlay(RoundedRectangle(cornerRadius: 6).stroke(edge, lineWidth: 1))
                 }
+                .disabled(isLocal && localModels.isEmpty)
                 check("Stream", on: streamOn) { streamOn.toggle() }
-                check("思考", on: thinkOn) { thinkOn.toggle() }
-                check("🔍 联网", on: webOn) { webOn.toggle() }
+                if isLocal {
+                    Text("思考/联网：本机模式关闭")
+                        .font(.system(size: 11))
+                        .foregroundColor(muted)
+                } else {
+                    check("思考", on: thinkOn) { thinkOn.toggle() }
+                    check("🔍 联网", on: webOn) { webOn.toggle() }
+                }
                 pickBtn("📎 附件") { attachPick = .files }
-                pickBtn("🖼 相册") { attachPick = .album }
+                pickBtn("🖼 相册") {
+                    if isLocal {
+                        netNote = "手机本机模式不支持图片附件（离线模型不能读图）：切回「电脑」，或直接发文字/文本文件。"
+                    } else {
+                        attachPick = .album
+                    }
+                }
                 pickBtn("粘贴") { pasteAttach() }
                 Button {
                     showSamples = true
@@ -648,16 +714,23 @@ struct ChatPage: View {
                 }
             }
 
-            if webOn {
+            if webOn && !isLocal {
                 Text("联网：查不查由模型决定 · 一次回答最多 3 个回合，每次搜索后重新排队 · 结果来自必应中文网页")
                     .font(.system(size: 11))
                     .foregroundColor(muted)
             }
-            if pend.contains(where: { $0.kind == "image" }), let v = visionNote {
-                Text(v)
-                    .font(.system(size: 11))
-                    .foregroundColor(orange)
+            if pend.contains(where: { $0.kind == "image" }) {
+                if isLocal {
+                    Text("手机本机模式不支持图片附件（离线模型不能读图）：先把图去掉，或切回「电脑」。")
+                        .font(.system(size: 11))
+                        .foregroundColor(orange)
+                } else if let v = visionNote {
+                    Text(v)
+                        .font(.system(size: 11))
+                        .foregroundColor(orange)
+                }
             }
+            if isLocal { rewritePanel }
             if voiceOn && pickedID == nil {
                 Text("语音回复开着，但音色还没挑 ⇒ 回答只出文字。点上面「音色」挑一条样本。")
                     .font(.system(size: 11))
@@ -676,20 +749,20 @@ struct ChatPage: View {
                     .overlay(RoundedRectangle(cornerRadius: 8).stroke(edge, lineWidth: 1))
                     .submitLabel(.send)
                     .onSubmit { send() }
-                Button(busy ? "回答中…" : "发送") { send() }
+                Button(busy ? "回答中…" : (rewriter.running ? "改写中…" : "发送")) { send() }
                     .font(.system(size: 14, weight: .semibold))
                     .foregroundColor(.white)
                     .padding(.horizontal, 18)
                     .frame(height: 44)
-                    .background(accent.opacity(busy ? 0.4 : 1))
+                    .background(accent.opacity((busy || rewriter.running) ? 0.4 : 1))
                     .cornerRadius(8)
-                    .disabled(busy || (draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && pend.isEmpty))
+                    .disabled(busy || rewriter.running || (draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && pend.isEmpty))
             }
 
             if !netNote.isEmpty {
                 Text(netNote)
                     .font(.system(size: 11))
-                    .foregroundColor(models.isEmpty ? orange : muted)
+                    .foregroundColor(netNoteColor)
                     .textSelection(.enabled)
             }
 
@@ -737,6 +810,306 @@ struct ChatPage: View {
         .padding(.vertical, 12)
         .background(surface)
         .overlay(alignment: .top) { Rectangle().fill(edge).frame(height: 1) }
+    }
+
+    // MARK: - 本机模型面板 / 改写面板
+
+    private var isLocal: Bool { source == "local" }
+
+    private var localModel: LocalModel? {
+        if let m = localModels.first(where: { $0.name == localModelName }) { return m }
+        return localModels.first(where: { $0.isDefault }) ?? localModels.first
+    }
+
+    private var localModelLabel: String {
+        guard let m = localModel else { return localModels.isEmpty ? "(没找到 .gguf)" : "选一个本机模型" }
+        return m.name + (m.isDefault ? "（推荐）" : " · \(LocalChatNet.fmtSize(m.bytes))")
+    }
+
+    private var localHeaderText: String {
+        if localModel == nil { return "本机：没找到模型" }
+        if !localLoadedNote.isEmpty { return "本机：就绪" }
+        if localStatus.hasPrefix("加载中") { return "本机：加载中…" }
+        if localStatus.contains("失败") { return "本机：加载失败" }
+        return "本机：\(localModelName.isEmpty ? "未加载" : localModelName)"
+    }
+
+    private var localHeaderColor: Color {
+        if localModel == nil { return red }
+        if !localLoadedNote.isEmpty { return green }
+        return orange
+    }
+
+    private var localStatusColor: Color {
+        if localModel == nil { return orange }
+        if !localLoadedNote.isEmpty { return green }
+        if localStatus.contains("失败") { return red }
+        if localStatus.hasPrefix("加载中") { return orange }
+        return muted
+    }
+
+    private var netNoteColor: Color {
+        if isLocal {
+            if netNote.hasPrefix("导入失败") || netNote.hasPrefix("手机本机模式") || netNote.hasPrefix("还没找到本机模型") {
+                return orange
+            }
+            return localModel == nil ? orange : muted
+        }
+        return models.isEmpty ? orange : muted
+    }
+
+    private var pendingTextAttaches: [ChatAttach] {
+        pend.filter { $0.kind == "text" }
+    }
+
+    private var localPanel: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Button("📥 导入模型(.gguf)") { attachPick = .model }
+                    .font(.system(size: 13))
+                    .foregroundColor(accent)
+                    .buttonStyle(.plain)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .overlay(RoundedRectangle(cornerRadius: 6).stroke(edge, lineWidth: 1))
+                    .disabled(modelImporting || busy || rewriter.running)
+                Button("重扫") { scanLocalModels() }
+                    .font(.system(size: 13))
+                    .foregroundColor(muted)
+                    .buttonStyle(.plain)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 6)
+                    .overlay(RoundedRectangle(cornerRadius: 6).stroke(edge, lineWidth: 1))
+                    .disabled(modelImporting || busy || rewriter.running)
+                Menu {
+                    Button("2048（省内存，默认）") { setLocalNctx(2048) }
+                    Button("4096（长文，更占内存）") { setLocalNctx(4096) }
+                } label: {
+                    Text("上下文 \(localNctx)")
+                        .font(.system(size: 12))
+                        .foregroundColor(fg)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 6)
+                        .background(bg)
+                        .overlay(RoundedRectangle(cornerRadius: 6).stroke(edge, lineWidth: 1))
+                }
+                .disabled(busy || rewriter.running)
+            }
+            Text(localStatus)
+                .font(.system(size: 11))
+                .foregroundColor(localStatusColor)
+                .textSelection(.enabled)
+            if modelImporting {
+                if let f = modelImportFrac {
+                    ProgressView(value: f, total: 1.0).tint(accent)
+                } else {
+                    ProgressView().controlSize(.small).tint(accent)
+                }
+                if !modelImportText.isEmpty {
+                    Text(modelImportText)
+                        .font(.system(size: 11))
+                        .foregroundColor(accent)
+                        .textSelection(.enabled)
+                }
+            }
+            Text("目录：\(LocalChatNet.documentsDir().path)")
+                .font(.system(size: 10))
+                .foregroundColor(muted)
+                .textSelection(.enabled)
+            Text("推荐文件名 \(LocalChatNet.defaultModelName)（约 1.1 GB）。本机离线推理、不联网；首次发送才加载，变声模型照常留在内存里。")
+                .font(.system(size: 10))
+                .foregroundColor(muted)
+        }
+    }
+
+    @ViewBuilder
+    private var rewritePanel: some View {
+        if rewriter.active || !pendingTextAttaches.isEmpty {
+            VStack(alignment: .leading, spacing: 4) {
+                if rewriter.active && rewriter.running {
+                    Text("逐段改写中：第 \(min(rewriter.done + 1, max(rewriter.total, 1)))/\(max(rewriter.total, 1)) 段 · \(rewriter.sourceName)")
+                        .font(.system(size: 12))
+                        .foregroundColor(accent)
+                    ProgressView(value: Double(rewriter.done), total: Double(max(rewriter.total, 1)))
+                        .tint(accent)
+                    if !rewriter.note.isEmpty {
+                        Text(rewriter.note)
+                            .font(.system(size: 11))
+                            .foregroundColor(muted)
+                            .textSelection(.enabled)
+                    }
+                    Button("停止改写") { rewriter.stop() }
+                        .font(.system(size: 12))
+                        .foregroundColor(orange)
+                        .buttonStyle(.plain)
+                } else if rewriter.active && rewriter.done < rewriter.total {
+                    if !rewriter.note.isEmpty {
+                        Text(rewriter.note)
+                            .font(.system(size: 11))
+                            .foregroundColor(orange)
+                            .textSelection(.enabled)
+                    }
+                    Button("继续改写（从第 \(rewriter.done + 1)/\(rewriter.total) 段）") { rewriter.resume() }
+                        .font(.system(size: 12))
+                        .foregroundColor(accent)
+                        .buttonStyle(.plain)
+                        .disabled(localModel == nil || busy)
+                    if !rewriter.outputName.isEmpty {
+                        Text("结果文件：Documents/\(rewriter.outputName)")
+                            .font(.system(size: 10))
+                            .foregroundColor(muted)
+                            .textSelection(.enabled)
+                    }
+                    if !pendingTextAttaches.isEmpty { rewriteStartButtons }
+                } else if rewriter.active && rewriter.done >= rewriter.total {
+                    if !rewriter.note.isEmpty {
+                        Text(rewriter.note)
+                            .font(.system(size: 11))
+                            .foregroundColor(green)
+                            .textSelection(.enabled)
+                    }
+                    Button("重新改写（覆盖 \(rewriter.outputName)）") {
+                        if let a = pendingTextAttaches.first {
+                            startRewrite(a, force: true)
+                        } else {
+                            netNote = "要重新改写，先把原文本再挂成附件。"
+                        }
+                    }
+                    .font(.system(size: 12))
+                    .foregroundColor(accent)
+                    .buttonStyle(.plain)
+                    .disabled(localModel == nil || busy || pendingTextAttaches.isEmpty)
+                } else {
+                    rewriteStartButtons
+                    Text("改写会按段落切片、顺序逐段请求，每完成一段追加写入 Documents/rewrite_…txt；中途可停可续，不会并发发多个请求。")
+                        .font(.system(size: 10))
+                        .foregroundColor(muted)
+                }
+            }
+            .padding(8)
+            .background(bg)
+            .overlay(RoundedRectangle(cornerRadius: 6).stroke(edge, lineWidth: 1))
+        }
+    }
+
+    private var rewriteStartButtons: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            ForEach(pendingTextAttaches) { a in
+                Button("逐段改写「\(a.name)」→ \(LocalRewriteRunner.outputBaseName(a.name))") {
+                    startRewrite(a, force: false)
+                }
+                .font(.system(size: 12))
+                .foregroundColor(accent)
+                .buttonStyle(.plain)
+                .disabled(localModel == nil || busy || rewriter.running ||
+                          a.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+        }
+    }
+
+    private func closeChat() {
+        if rewriter.running { rewriter.stop() }
+        LocalChatNet.unload()
+        VoiceJournal.line("聊天页关闭：卸载本机模型（如果载着）")
+        onClose()
+    }
+
+    private func scanLocalModels() {
+        let rows = LocalChatNet.scanModels()
+        localModels = rows
+        if !rows.contains(where: { $0.name == localModelName }) {
+            if let d = rows.first(where: { $0.isDefault }) ?? rows.first {
+                localModelName = d.name
+                UserDefaults.standard.set(d.name, forKey: "chatLocalModelName")
+                localLoadedNote = ""
+            } else {
+                localModelName = ""
+                localLoadedNote = ""
+            }
+        }
+        if rows.isEmpty {
+            localStatus = "未找到模型：点「导入模型(.gguf)」，或把 .gguf 放进 Documents/（文件 App → Voice）。"
+        } else if localLoadedNote.isEmpty {
+            localStatus = "已找到 \(rows.count) 个模型（首次发送时自动加载）"
+        } else {
+            localStatus = "就绪：\(localLoadedNote)（上下文 \(localNctx)）"
+        }
+        let names = rows.prefix(6).map { "\($0.name) \(LocalChatNet.fmtSize($0.bytes))" }.joined(separator: "；")
+        VoiceJournal.line("本机模型扫描：\(rows.count) 个 gguf［\(names)］")
+    }
+
+    private func pickLocalModel(_ m: LocalModel) {
+        localModelName = m.name
+        UserDefaults.standard.set(m.name, forKey: "chatLocalModelName")
+        localLoadedNote = ""
+        localStatus = "已选 \(m.name)（\(LocalChatNet.fmtSize(m.bytes))，首次发送时自动加载）"
+        LocalChatNet.unload()
+        VoiceJournal.line("本机聊天模型 → \(m.name)（\(LocalChatNet.fmtSize(m.bytes))）")
+    }
+
+    private func setLocalNctx(_ n: Int) {
+        localNctx = n
+        UserDefaults.standard.set(n, forKey: "chatLocalNCtx")
+        localLoadedNote = ""
+        LocalChatNet.unload()
+        localStatus = "上下文改为 \(n)（下次发送重新加载模型）"
+        VoiceJournal.line("本机聊天上下文 → \(n)")
+    }
+
+    private func startModelImport(_ url: URL) {
+        let scoped = url.startAccessingSecurityScopedResource()
+        let name = url.lastPathComponent
+        modelImporting = true
+        modelImportFrac = nil
+        modelImportText = "准备导入 \(name)…"
+        localStatus = "拷贝中：\(name)…"
+        netNote = ""
+        VoiceJournal.line("本机模型导入开始：\(name)（securityScoped=\(scoped)）")
+        DispatchQueue.global(qos: .userInitiated).async {
+            let r = LocalModelImport.copyIntoDocuments(from: url) { msg, frac in
+                DispatchQueue.main.async {
+                    self.modelImportText = msg
+                    self.modelImportFrac = frac
+                }
+            }
+            if scoped { url.stopAccessingSecurityScopedResource() }
+            DispatchQueue.main.async {
+                self.modelImporting = false
+                self.modelImportFrac = nil
+                switch r {
+                case .success(let n):
+                    self.modelImportText = ""
+                    self.localModelName = n
+                    UserDefaults.standard.set(n, forKey: "chatLocalModelName")
+                    self.localLoadedNote = ""
+                    self.netNote = "模型已导入：\(n)（Documents 根目录）。首次发送时自动加载。"
+                    VoiceJournal.line("本机模型导入成功：\(n)")
+                    self.scanLocalModels()
+                    self.localModelName = n
+                    UserDefaults.standard.set(n, forKey: "chatLocalModelName")
+                    self.localStatus = "已导入 \(n)（首次发送时自动加载）"
+                case .failure(let f):
+                    self.modelImportText = ""
+                    self.netNote = "导入失败：\(f.message)"
+                    self.localStatus = "导入失败：\(f.message)"
+                    VoiceJournal.line("本机模型导入失败：\(f.message)")
+                }
+            }
+        }
+    }
+
+    private func startRewrite(_ a: ChatAttach, force: Bool) {
+        guard let lm = localModel else {
+            netNote = "还没找到本机模型：先导入 .gguf 再改写。"
+            return
+        }
+        let text = a.text
+        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            netNote = "这份文本是空的，没法改写。"
+            return
+        }
+        rewriter.start(text: text, sourceName: a.name, modelPath: lm.url, nCtx: localNctx, force: force)
+        VoiceJournal.line("点「逐段改写」：\(a.name) \(text.count) 字／模型 \(lm.name)／n_ctx \(localNctx)／force \(force)")
     }
 
     private func check(_ label: String, on: Bool, _ action: @escaping () -> Void) -> some View {
@@ -829,12 +1202,13 @@ struct ChatPage: View {
     /// 挂着图、而选中的模型明确报了「不支持读图」时先说一句（网页 Models 页那行 vision 的读数）。
     /// nil = 后端没上报模态，那种情况不拦也不瞎猜。
     private var visionNote: String? {
+        if isLocal { return nil }
         guard let m = models.first(where: { $0.name == model }) else { return nil }
         if m.vision == false { return "「\(m.name)」没加载投影器（--mmproj）⇒ 图发过去会被后端拒。换个能读图的模型，或把图减掉。" }
         return nil
     }
 
-    /// 一个呈现给两种选择器。收场由回调自己做（这环境下 cover 不会自己消失）。
+    /// 一个呈现给几种选择器。收场由回调自己做（这环境下 cover 不会自己消失）。
     @ViewBuilder
     private func attachPage(_ which: AttachPick) -> some View {
         if which == .album {
@@ -843,6 +1217,15 @@ struct ChatPage: View {
             }, onCancel: { msg in
                 addNote("附件：" + msg)
                 VoiceJournal.line("相册选图取消／失败（\(msg)）")
+            }, onDismiss: {
+                attachPick = nil
+            })
+        } else if which == .model {
+            ModelImportPickerHost(onPick: { url in
+                startModelImport(url)
+            }, onCancel: { msg in
+                addNote("导入模型：" + msg)
+                VoiceJournal.line("选模型取消（\(msg)）")
             }, onDismiss: {
                 attachPick = nil
             })
@@ -860,7 +1243,13 @@ struct ChatPage: View {
     }
 
     private func take(_ got: (ChatAttach?, String)) {
-        if let a = got.0 { pend.append(a) }
+        if let a = got.0 {
+            if isLocal && a.kind == "image" {
+                addNote("附件：手机本机模式不支持图片附件（离线模型不能读图），这张没挂上。")
+            } else {
+                pend.append(a)
+            }
+        }
         if !got.1.isEmpty { addNote("附件：" + got.1) }
     }
 
@@ -873,7 +1262,13 @@ struct ChatPage: View {
     /// 网页是 Ctrl+V：有图当附件、纯文字照旧进输入框。手机没有光标位置可插，文字接在草稿末尾。
     private func pasteAttach() {
         let (a, note, text) = ChatAttachIO.fromPasteboard(pending: pend)
-        if let a = a { pend.append(a) }
+        if let a = a {
+            if isLocal && a.kind == "image" {
+                addNote("附件：手机本机模式不支持图片附件（离线模型不能读图），这张没挂上。")
+            } else {
+                pend.append(a)
+            }
+        }
         if !note.isEmpty { addNote("附件：" + note) }
         if !text.isEmpty {
             draft += text
@@ -970,18 +1365,38 @@ struct ChatPage: View {
 
     private func send() {
         let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty || !pend.isEmpty, !busy else { return }
+        guard !text.isEmpty || !pend.isEmpty, !busy, !rewriter.running else { return }
         // 发出去就收键盘：这一页没有别的地方能点掉它，留着会一直挡住半屏对话
         focus = nil
-        guard !model.isEmpty else {
-            netNote = "还没拿到模型清单：先把电脑地址填对，点「测试」"
-            return
+        if isLocal {
+            guard let lm = localModel else {
+                netNote = "还没找到本机模型：点「导入模型(.gguf)」选一个 .gguf（推荐 \(LocalChatNet.defaultModelName)），存在 Documents/：\(LocalChatNet.documentsDir().path)。也可以换更小的模型（如 0.6B Q4）。"
+                return
+            }
+            if pend.contains(where: { $0.kind == "image" }) {
+                netNote = "手机本机模式不支持图片附件（离线模型不能读图）：先把图去掉，或切回「电脑」。"
+                return
+            }
+            _ = lm
+        } else {
+            guard !model.isEmpty else {
+                netNote = "还没拿到模型清单：先把电脑地址填对，点「测试」"
+                return
+            }
         }
         let sample = samples.first { $0.id == pickedID }
         let taken = pend
         pend = []
         draft = ""
         busy = true
+        let local = isLocal
+        let modelURL = localModel?.url
+        let nCtx = localNctx
+        let fileBody = taken.filter { $0.kind == "text" }.map { $0.text }.joined(separator: "\n\n")
+        let sourceName = taken.first(where: { $0.kind == "text" })?.name ?? "长文本"
+        let readBudget = TextChunker.budget(nCtx: nCtx).read
+        let longBody = !fileBody.isEmpty && fileBody.count > readBudget
+        let longDraft = fileBody.isEmpty && text.count > readBudget
         let uid = nextID()
         var me = ChatRecord(id: uid, role: "user", text: text)
         me.imgs = taken.filter { $0.kind == "image" }
@@ -991,23 +1406,73 @@ struct ChatPage: View {
         feed.append(ChatRecord(id: aid, role: "assistant"))
         mutate(aid) {
             $0.live = true
-            $0.waiting = "正在确认后端是否空闲…"
+            $0.waiting = local ? "准备本机模型…" : "正在确认后端是否空闲…"
         }
         let hist = history()
         save()
         scrollTick += 1
-        VoiceJournal.line("聊天发出 #\(uid) \(text.count) 字＋图 \(me.imgs.count) 张＋文件 \(me.files.count) 个"
-                          + "（\(me.files.reduce(0) { $0 + $1.chars }) 字符）→ \(ChatNet.normalized(server))｜模型 \(model)"
-                          + "｜stream \(streamOn) 思考 \(thinkOn) 联网 \(webOn)｜音色 \(sampleName)｜语音回复 \(voiceOn)")
+        if local {
+            VoiceJournal.line("聊天发出 #\(uid) \(text.count) 字＋图 \(me.imgs.count) 张＋文件 \(me.files.count) 个（\(me.files.reduce(0) { $0 + $1.chars }) 字符）→ 手机本机 \(modelURL?.lastPathComponent ?? "?")｜上下文 \(nCtx)｜stream \(streamOn)｜音色 \(sampleName)｜语音回复 \(voiceOn)")
+        } else {
+            VoiceJournal.line("聊天发出 #\(uid) \(text.count) 字＋图 \(me.imgs.count) 张＋文件 \(me.files.count) 个"
+                              + "（\(me.files.reduce(0) { $0 + $1.chars }) 字符）→ \(ChatNet.normalized(server))｜模型 \(model)"
+                              + "｜stream \(streamOn) 思考 \(thinkOn) 联网 \(webOn)｜音色 \(sampleName)｜语音回复 \(voiceOn)")
+        }
         Task { @MainActor in
-            await preflight(aid)
-            let a = await ChatNet.chat(base: server, model: model, history: hist, stream: streamOn,
-                                       thinking: thinkOn, web: webOn) { ev in
-                // ChatNet.chat 是 nonisolated async：从这句 await 起它就不在主线程上了，
-                // 流里每个字都回调过来 ⇒ 改 @State 必须自己排回主线程（同 ④⑤ 那两条 onStage 的做法）。
-                DispatchQueue.main.async { self.apply(ev, aid) }
+            if local {
+                guard let url = modelURL else {
+                    var a = ChatNet.Answer()
+                    a.note = "本机模型路径没了，重新导入模型再试。"
+                    finish(a, aid, sample)
+                    return
+                }
+                let status: (String) -> Void = { msg in
+                    DispatchQueue.main.async {
+                        if msg.hasPrefix("本机模型就绪") {
+                            self.localLoadedNote = self.localModelName
+                            self.localStatus = "就绪：\(self.localModelName)（上下文 \(self.localNctx)）"
+                            self.mutate(aid) { $0.waiting = "" }
+                        } else if msg.hasPrefix("加载中") || msg.contains("失败") {
+                            self.localStatus = msg
+                            self.mutate(aid) { $0.waiting = msg }
+                        } else {
+                            self.mutate(aid) { $0.waiting = msg }
+                        }
+                    }
+                }
+                let a: ChatNet.Answer
+                if longBody || longDraft {
+                    let body = longBody ? fileBody : text
+                    let q = longBody ? text : ""
+                    let n = TextChunker.pieces(body, budget: readBudget).count
+                    VoiceJournal.line("本机长文切片：\(sourceName) 共 \(body.count) 字（预算 \(readBudget) 字/段，上下文 \(nCtx)）→ \(n) 段；附件文本只在本地处理，不出网")
+                    DispatchQueue.main.async {
+                        self.addNote("本机上下文有限：内容 \(body.count) 字超过单次预算 \(readBudget) 字，已自动切成 \(n) 段逐段处理（回答会标【第 i/\(n) 段】）。长文改写请用上面的「逐段改写」。")
+                    }
+                    a = await LocalChatNet.chatLong(modelPath: url, nCtx: nCtx, question: q,
+                                                    sourceName: sourceName, body: body,
+                                                    stream: streamOn,
+                                                    onEvent: { ev in
+                        DispatchQueue.main.async { self.apply(ev, aid) }
+                    }, onStatus: status)
+                } else {
+                    a = await LocalChatNet.chat(modelPath: url, nCtx: nCtx, history: hist,
+                                                stream: streamOn, thinking: false, web: false,
+                                                onEvent: { ev in
+                        DispatchQueue.main.async { self.apply(ev, aid) }
+                    }, onStatus: status)
+                }
+                finish(a, aid, sample)
+            } else {
+                await preflight(aid)
+                let a = await ChatNet.chat(base: server, model: model, history: hist, stream: streamOn,
+                                           thinking: thinkOn, web: webOn) { ev in
+                    // ChatNet.chat 是 nonisolated async：从这句 await 起它就不在主线程上了，
+                    // 流里每个字都回调过来 ⇒ 改 @State 必须自己排回主线程（同 ④⑤ 那两条 onStage 的做法）。
+                    DispatchQueue.main.async { self.apply(ev, aid) }
+                }
+                finish(a, aid, sample)
             }
-            finish(a, aid, sample)
         }
     }
 
@@ -1108,6 +1573,10 @@ struct ChatPage: View {
             save()
             busy = false
             scrollTick += 1
+            if isLocal && localModel != nil {
+                localLoadedNote = localModelName
+                localStatus = "就绪：\(localModelName)（上下文 \(localNctx)）"
+            }
             VoiceJournal.line("聊天回答 #\(id)：\(a.text.count) 字／思考 \(a.think.count) 字／来源 \(a.sources.count) 条")
             if voiceOn && !a.text.isEmpty {
                 if sample == nil {
@@ -1126,6 +1595,10 @@ struct ChatPage: View {
             }
             save()
             busy = false
+            if isLocal && a.note.hasPrefix("本机模型加载失败") {
+                localLoadedNote = ""
+                localStatus = a.note
+            }
             VoiceJournal.line("聊天失败 #\(id)：\(a.note)")
         }
     }
@@ -1179,6 +1652,7 @@ struct ChatPage: View {
     }
 
     private func newSession() {
+        if rewriter.running { rewriter.stop() }
         // 副本清掉之后那些 wav 就没有任何入口指得着了 ⇒ 一起收掉，别留在盘上（历史页也就不用替它擦屁股）
         var gone = 0
         for it in feed {
@@ -1237,6 +1711,10 @@ struct ChatPage: View {
 
     @MainActor
     private func reloadModels() async {
+        if isLocal {
+            scanLocalModels()
+            return
+        }
         do {
             let rows = try await ChatNet.dashboard(server)
             models = rows

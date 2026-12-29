@@ -36,7 +36,7 @@ targets:
         CFBundleIdentifier: com.qoder.voice
         CFBundlePackageType: APPL
         CFBundleShortVersionString: "0.1"
-        CFBundleVersion: "56"
+        CFBundleVersion: "57"
         CFBundleInfoDictionaryVersion: "6.0"
         # 「导出到手机」的第二条路：开了这两个开关后 Documents 整个出现在「文件」app 里，
         # 录的音、样本、输出 wav 可以就地看和播，不必每条都点一次分享面板。
@@ -76,9 +76,23 @@ targets:
         SWIFT_OBJC_BRIDGING_HEADER: SourcesVoice/Voice-Bridging-Header.h
         HEADER_SEARCH_PATHS:
           - "$(PROJECT_DIR)/Vendor/onnxruntime.xcframework/ios-arm64/onnxruntime.framework/Headers"
-        # 这个切片是个 fat 容器套 !<arch> 静态库，-framework 链法一个符号都进不去，
-        # 只能 force_load 整档；ORT 本体是 C++，libc++ 要一起给。
+          - "$(PROJECT_DIR)/Vendor/llama/include"
+        # ORT 这个切片是个 fat 容器套 !<arch> 静态库，-framework 链法一个符号都进不去，
+        # 只能 force_load 整档；ORT/llama 本体都是 C++，libc++ 要一起给。
+        # llama.cpp 是 CI 从固定 tag 编出来的 ios-arm64 静态库（Metal kernel 已嵌进二进制），同样 force_load。
         OTHER_LDFLAGS:
           - "-force_load"
           - "$(PROJECT_DIR)/Vendor/onnxruntime.xcframework/ios-arm64/onnxruntime.framework/onnxruntime"
+          - "-force_load"
+          - "$(PROJECT_DIR)/Vendor/llama/libllama_combined.a"
           - "-lc++"
+          - "-framework"
+          - "Metal"
+          - "-framework"
+          - "MetalKit"
+          - "-framework"
+          - "Accelerate"
+          - "-framework"
+          - "Foundation"
+          - "-framework"
+          - "CoreFoundation"

@@ -2070,16 +2070,18 @@ struct ContentView: View {
                     .foregroundColor(.secondary)
             }
 
-            Text("问话走局域网到电脑上那个「AI Local Model Manager」代理（它再转给本机 llama-server）：手机不装语言模型，也不往云上发一个字节。页面和电脑上那个聊天页一样，多的只有「音色」和「语音回复」；念回答走的就是 ④ 那条链，所以 ⑥ 在念时上面四条不给按，反过来也一样。")
+            Text("聊天页第一行选「模型来源」：默认「电脑（局域网）」走电脑上那个「AI Local Model Manager」代理（它再转给本机 llama-server）；也可以选「手机本机（离线）」，把 .gguf 放进 Voice 的 Documents/（或页内「导入模型(.gguf)」从「文件」App 选），用 llama.cpp 在手机进程内推理，完全断网可用。页面和电脑上那个聊天页一样，多的只有「模型来源」、「音色」和「语音回复」；念回答走的就是 ④ 那条链，所以 ⑥ 在念时上面四条不给按，反过来也一样。")
                 .font(.caption)
                 .foregroundColor(.secondary)
-            Text("先决条件：手机和电脑在同一个局域网，电脑上那个代理起着（start.bat，端口 8000），聊天页第一行把地址填成 http://<电脑IP>:8000 再点「测试」。第一次连会问「允许访问本地网络吗」，点允许；不让就去 设置 → 隐私与安全性 → 本地网络 里把 LiveContainer 打开。地址、模型、音色、语音回复都记在这台手机上，下次不用重填。")
+            Text("先决条件（电脑模式）：手机和电脑在同一个局域网，电脑上那个代理起着（start.bat，端口 8000），聊天页第一行把地址填成 http://<电脑IP>:8000 再点「测试」。第一次连会问「允许访问本地网络吗」，点允许；不让就去 设置 → 隐私与安全性 → 本地网络 里把 LiveContainer 打开。地址、模型来源、本机/电脑模型、音色、语音回复都记在这台手机上，下次不用重填。")
                 .font(.caption)
                 .foregroundColor(.secondary)
         }
     }
 
     private var chatServerLine: String {
+        let src = UserDefaults.standard.string(forKey: "chatModelSource") ?? "lan"
+        if src == "local" { return "手机本机（离线 GGUF）" }
         let s = UserDefaults.standard.string(forKey: "aiServerURL") ?? ""
         return s.isEmpty ? "电脑地址还没填" : ChatNet.normalized(s)
     }

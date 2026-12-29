@@ -217,6 +217,7 @@ enum ChatAttachIO {
 enum AttachPick: String, Identifiable {
     case files
     case album
+    case model
     var id: String { rawValue }
 }
 

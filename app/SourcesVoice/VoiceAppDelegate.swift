@@ -146,6 +146,10 @@ final class VoiceAppDelegate: NSObject, UIApplicationDelegate {
     /// 被系统杀之前通常会先喊这一声，喊了就是水位问题，没喊就是我自己的 bug。
     func applicationDidReceiveMemoryWarning(_ application: UIApplication) {
         VoiceJournal.line("收到内存警告（余量 \(VoiceFacts.headroomMB()) MB）")
+        // 本地聊天模型是后加的：内存紧时先把 LLM 让出去，变声/转写那套 ONNX 一直留着，不动它。
+        if LlamaEngine.shared.isLoaded || LlamaEngine.shared.isGeneratingNow() {
+            LlamaEngine.shared.unloadIfNotGenerating()
+        }
     }
 
     func application(_ application: UIApplication,

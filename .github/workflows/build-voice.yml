@@ -7,6 +7,7 @@ on:
       - 'app/SourcesVoice/**'
       - 'app/project-voice.yml'
       - 'ci/voice_chain_gate.swift'
+      - 'ci/text_chunker_check.swift'
       - '.github/workflows/build-voice.yml'
   workflow_dispatch:
 
@@ -20,7 +21,7 @@ concurrency:
 jobs:
   ipa:
     runs-on: macos-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
 
@@ -190,6 +191,37 @@ jobs:
             exit 1
           fi
 
+      - name: 自检 TextChunker（长文本切片，不过不出包）
+        run: |
+          set +e
+          L=/tmp/tc/step.log
+          rm -rf /tmp/tc && mkdir -p /tmp/tc
+          ios=$(xcrun --sdk iphoneos --show-sdk-path)
+          TC="$GITHUB_WORKSPACE/app/SourcesVoice/TextChunker.swift"
+          # 顶层代码只能在 main.swift 里：照 MelFrontEnd 的做法把检查脚本拷成 main.swift
+          cp "$GITHUB_WORKSPACE/ci/text_chunker_check.swift" /tmp/tc/main.swift
+          { echo "=== swift version ==="; swiftc --version;
+            echo "=== files ==="; ls -l "$TC" /tmp/tc/main.swift; } > $L 2>&1
+
+          swiftc -typecheck -sdk "$ios" -target arm64-apple-ios18.0 \
+            "$TC" /tmp/tc/main.swift >> $L 2>&1
+          echo "=== iOS typecheck rc=$? ===" >> $L
+
+          swiftc -O -o /tmp/tc/tc_test "$TC" /tmp/tc/main.swift >> $L 2>&1
+          echo "=== swiftc(macos) rc=$? ===" >> $L
+
+          /tmp/tc/tc_test >> $L 2>&1
+          echo "=== tc_test rc=$? ===" >> $L
+          bad=$(grep -o 'TC-BAD=[0-9]*' /tmp/tc/step.log | tail -1 | cut -d= -f2)
+          echo "=== bad=$bad ===" >> $L
+          cat $L
+
+          # 切片错了本机模型要么爆上下文要么改写丢半本书，这里必须全过
+          if [ -z "$bad" ] || [ "$bad" != "0" ]; then
+            echo "TextChunker 自检没过，不出 IPA"
+            exit 1
+          fi
+
       - name: 取 ONNX Runtime（自留副本，逐字节校验）
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -209,6 +241,115 @@ jobs:
           test -s "$F/Headers/onnxruntime_c_api.h"
           ls -l "$F"
           du -sh "$V"
+
+      # 注意顺序：上面的 ORT 步骤会 rm -rf app/Vendor，llama 必须排在它之后
+      - name: 缓存 llama.cpp iOS 静态库
+        id: llama-cache
+        uses: actions/cache@v4
+        with:
+          path: app/Vendor/llama
+          key: llama-b13791-ios-arm64-v1
+
+      - name: 构建 llama.cpp（iOS arm64 静态库，Metal 内嵌）
+        run: |
+          set -uo pipefail
+          L=/tmp/llama-build.log
+          OUT="$GITHUB_WORKSPACE/app/Vendor/llama"
+          if [ -s "$OUT/libllama_combined.a" ] && [ -s "$OUT/include/llama.h" ]; then
+            echo "=== llama.cpp 缓存命中 ===" | tee $L
+            ls -lh "$OUT/libllama_combined.a" | tee -a $L
+            exit 0
+          fi
+          echo "=== clone llama.cpp b13791 ===" > $L
+          rm -rf /tmp/llama-src /tmp/llama-build
+          git clone --depth 1 --branch b13791 https://github.com/ggml-org/llama.cpp.git /tmp/llama-src >> $L 2>&1
+          RC=$?
+          if [ $RC -ne 0 ]; then
+            echo "clone tag rc=$RC，改按固定 commit 拉" >> $L
+            rm -rf /tmp/llama-src && mkdir -p /tmp/llama-src
+            git -C /tmp/llama-src init -q >> $L 2>&1
+            git -C /tmp/llama-src fetch --depth 1 https://github.com/ggml-org/llama.cpp.git \
+              fb89eb95f8936e56d5ca22241a37f5cb1075dadb >> $L 2>&1
+            git -C /tmp/llama-src checkout -q FETCH_HEAD >> $L 2>&1
+          fi
+          HEAD=$(git -C /tmp/llama-src rev-parse HEAD 2>/dev/null || echo none)
+          echo "=== HEAD $HEAD ===" >> $L
+          if [ "$HEAD" != "fb89eb95f8936e56d5ca22241a37f5cb1075dadb" ]; then
+            echo "llama.cpp commit 对不上：$HEAD" >> $L
+            tail -80 $L
+            exit 1
+          fi
+
+          echo "=== cmake configure ===" >> $L
+          cmake -S /tmp/llama-src -B /tmp/llama-build -G Xcode \
+            -DCMAKE_SYSTEM_NAME=iOS \
+            -DCMAKE_OSX_SYSROOT=iphoneos \
+            -DCMAKE_OSX_ARCHITECTURES=arm64 \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=16.4 \
+            -DCMAKE_XCODE_ATTRIBUTE_SUPPORTED_PLATFORMS=iphoneos \
+            -DCMAKE_XCODE_ATTRIBUTE_CODE_SIGNING_ALLOWED=NO \
+            -DCMAKE_XCODE_ATTRIBUTE_CODE_SIGNING_REQUIRED=NO \
+            -DCMAKE_XCODE_ATTRIBUTE_ONLY_ACTIVE_ARCH=NO \
+            -DBUILD_SHARED_LIBS=OFF \
+            -DLLAMA_BUILD_APP=OFF \
+            -DLLAMA_BUILD_COMMON=OFF \
+            -DLLAMA_BUILD_EXAMPLES=OFF \
+            -DLLAMA_BUILD_TOOLS=OFF \
+            -DLLAMA_BUILD_TESTS=OFF \
+            -DLLAMA_BUILD_SERVER=OFF \
+            -DLLAMA_BUILD_MTMD=OFF \
+            -DGGML_METAL=ON \
+            -DGGML_METAL_EMBED_LIBRARY=ON \
+            -DGGML_METAL_TARGET_OS=ios \
+            -DGGML_BLAS_DEFAULT=ON \
+            -DGGML_NATIVE=OFF \
+            -DGGML_OPENMP=OFF \
+            -DLLAMA_OPENSSL=OFF \
+            -DMTMD_VIDEO=OFF >> $L 2>&1
+          RC=$?
+          echo "=== cmake configure rc=$RC ===" >> $L
+          if [ $RC -ne 0 ]; then
+            tail -80 $L
+            exit 1
+          fi
+
+          echo "=== cmake build ===" >> $L
+          cmake --build /tmp/llama-build --config Release -- -quiet >> $L 2>&1
+          RC=$?
+          echo "=== cmake build rc=$RC ===" >> $L
+          if [ $RC -ne 0 ]; then
+            tail -120 $L
+            exit 1
+          fi
+
+          LIBS=$(find /tmp/llama-build -name "*.a" -not -path "*/CMakeFiles/*" | sort)
+          echo "=== .a files ===" >> $L
+          echo "$LIBS" >> $L
+          if [ -z "$LIBS" ]; then
+            echo "没找到构建出的 .a" >> $L
+            tail -80 $L
+            exit 1
+          fi
+
+          rm -rf "$OUT" && mkdir -p "$OUT/include"
+          xcrun libtool -static -o "$OUT/libllama_combined.a" $LIBS >> $L 2>&1
+          xcrun ranlib "$OUT/libllama_combined.a" >> $L 2>&1
+          cp /tmp/llama-src/include/*.h "$OUT/include/"
+          cp /tmp/llama-src/ggml/include/*.h "$OUT/include/"
+          echo "=== check symbols ===" >> $L
+          if ! nm -gU "$OUT/libllama_combined.a" 2>/dev/null | grep -q "llama_model_load_from_file"; then
+            echo "合并静态库里没有 llama_model_load_from_file" >> $L
+            tail -60 $L
+            exit 1
+          fi
+          if ! nm -gU "$OUT/libllama_combined.a" 2>/dev/null | grep -q "ggml_backend_metal"; then
+            echo "合并静态库里没有 Metal 后端符号" >> $L
+            tail -60 $L
+            exit 1
+          fi
+          ls -lh "$OUT/libllama_combined.a" "$OUT/include" >> $L 2>&1
+          du -sh "$OUT" >> $L 2>&1
+          tail -60 $L
 
       - name: 自检 OrtShim + Swift 互操作（只出诊断，不拦路）
         run: |
@@ -231,12 +372,21 @@ jobs:
           echo "=== OrtShim.o 里待 force_load 解析的符号 ===" >> $L
           nm -u /tmp/ot/OrtShim.o >> $L 2>&1
 
+          # llama.cpp 的 C 桥接（LlamaShim.c）同理单独编一遍
+          xcrun --sdk iphoneos clang -c -std=gnu17 -O2 -Wall -Wextra \
+            -target $T -isysroot "$ios" \
+            -I "$GITHUB_WORKSPACE/app/Vendor/llama/include" -I "$SV" \
+            "$SV/LlamaShim.c" -o /tmp/ot/LlamaShim.o >> $L 2>&1
+          echo "=== LlamaShim clang rc=$? ===" >> $L
+          ls -l /tmp/ot/LlamaShim.o >> $L 2>&1
+
           # Swift 侧：bridging header 真导得进来、Ort.swift 那些 C 指针写法真过得了类型。
           # swiftc 不认 -isysroot（上一轮就是 "unknown argument: '-isysroot'" rc=1，等于没测），
           # 只用 -sdk；-Xcc -I 才是给 clang 导入器的头文件搜索路径。
           xcrun --sdk iphoneos swiftc -typecheck -target $T -sdk "$ios" \
             -import-objc-header "$SV/Voice-Bridging-Header.h" \
             -Xcc -I -Xcc "$HD" \
+            -Xcc -I -Xcc "$GITHUB_WORKSPACE/app/Vendor/llama/include" \
             "$SV"/*.swift > /tmp/ot/swift.log 2>&1
           echo "=== swiftc typecheck rc=$? ===" >> $L
           echo "=== error（去重，最多 40 条）===" >> $L
@@ -293,10 +443,12 @@ jobs:
           cd /tmp
           { echo "### 自检 ZipExtractor（step.log）"; cat /tmp/zt/step.log 2>/dev/null || echo "(未跑或空)";
             echo; echo "### 自检 MelFrontEnd（step.log）"; cat /tmp/fe/step.log 2>/dev/null || echo "(未跑或空)";
+            echo; echo "### 自检 TextChunker（step.log）"; cat /tmp/tc/step.log 2>/dev/null || echo "(未跑或空)";
             echo; echo "### 自检 OrtShim + Swift 互操作（step.log）"; cat /tmp/ot/step.log 2>/dev/null || echo "(未跑或空)";
-            echo; echo "### vendored ONNX Runtime";
-            find "$GITHUB_WORKSPACE/app/Vendor" -maxdepth 4 2>/dev/null | head -20 || echo "(app/Vendor 不存在 = 取包那步没跑)";
-            du -sh "$GITHUB_WORKSPACE/app/Vendor" 2>/dev/null || true;
+            echo; echo "### llama.cpp 构建日志"; cat /tmp/llama-build.log 2>/dev/null || echo "(未跑或空)";
+            echo; echo "### vendored ONNX Runtime / llama.cpp";
+            find "$GITHUB_WORKSPACE/app/Vendor" -maxdepth 4 2>/dev/null | head -40 || echo "(app/Vendor 不存在 = 取包那步没跑)";
+            du -sh "$GITHUB_WORKSPACE/app/Vendor"/* 2>/dev/null || true;
             echo; echo "### xcodegen"; cat /tmp/gen.log 2>/dev/null || echo "(空)";
             echo; echo "### SourcesVoice 清单"; ls -l "$GITHUB_WORKSPACE/app/SourcesVoice" 2>/dev/null || echo "(空)";
             echo; echo "### 编译错误（去重）";
