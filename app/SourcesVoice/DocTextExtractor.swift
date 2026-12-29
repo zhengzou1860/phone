@@ -206,7 +206,7 @@ enum DocTextExtractor {
         var b = TextBuilder(limit: maxChars)
         for (i, e) in slides.enumerated() {
             if b.truncated { break }
-            let (data, err) = readEntry(url, e, name: name)
+            let (data, err) = readEntry(url, entry: e, name: name)
             if !err.isEmpty { return fail(err) }
             guard let d = data, !d.isEmpty else { continue }
             let p = parseMarkup(d, style: .slides, maxChars: maxChars)
@@ -253,7 +253,7 @@ enum DocTextExtractor {
         guard let entries = opened else { return fail("\(name)：打不开这个 Excel 文件") }
         var shared: [String] = []
         if let e = entries.first(where: { normEntry($0.filename).lowercased().hasSuffix("xl/sharedstrings.xml") }) {
-            let (data, err) = readEntry(url, e, name: name)
+            let (data, err) = readEntry(url, entry: e, name: name)
             if !err.isEmpty { return fail(err) }
             if let d = data, !d.isEmpty {
                 shared = parseSharedStrings(d)
@@ -271,7 +271,7 @@ enum DocTextExtractor {
         var b = TextBuilder(limit: maxChars)
         for (i, e) in sheets.enumerated() {
             if b.truncated { break }
-            let (data, err) = readEntry(url, e, name: name)
+            let (data, err) = readEntry(url, entry: e, name: name)
             if !err.isEmpty { return fail(err) }
             guard let d = data, !d.isEmpty else { continue }
             let s = parseSheet(d, shared: shared, maxChars: maxChars)
