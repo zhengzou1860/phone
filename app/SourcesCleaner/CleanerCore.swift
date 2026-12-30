@@ -6,6 +6,7 @@ enum CleanCategory: String, CaseIterable, Identifiable, Sendable {
     case junk
     case model
     case history
+    case media
 
     var id: String { rawValue }
 
@@ -14,6 +15,7 @@ enum CleanCategory: String, CaseIterable, Identifiable, Sendable {
         case .junk: return "调试垃圾"
         case .model: return "模型冗余"
         case .history: return "旧成片与历史记录"
+        case .media: return "图片与视频"
         }
     }
 
@@ -25,6 +27,8 @@ enum CleanCategory: String, CaseIterable, Identifiable, Sendable {
             return "旧模型包、旧版本编译缓存、没删掉的深度缓存；当前模型和下载中的 archive.part 一律保留"
         case .history:
             return "所有视频文件（含子目录和 tmp 里的）以及鼾声监测的旧一晚；默认不勾，保留几天由你填"
+        case .media:
+            return "按后缀递归列 LC 下所有容器的图片和视频（含白名单外的容器），不限时间；一律不默认勾，要你手动勾了才删"
         }
     }
 }
@@ -103,6 +107,16 @@ enum CleanerDiscovery {
         !isForbidden(id) && apps.contains { $0.bundleID == id }
     }
 
+    /// LC 各版本的容器目录写法不一样，这四种都要认。
+    static func dataRootCandidates(home: URL) -> [URL] {
+        [
+            home.appendingPathComponent("Documents/Data/Application", isDirectory: true),
+            home.appendingPathComponent("LiveContainer/Documents/Data/Application", isDirectory: true),
+            home.appendingPathComponent("LiveContainer/Data/Application", isDirectory: true),
+            home.appendingPathComponent("Data/Application", isDirectory: true),
+        ]
+    }
+
     /// `homeHint` / `tmpDir` 只给自检用；手机上跑的时候传默认值，走环境变量和可执行文件位置。
     static func discover(homeHint: URL? = nil, tmpDir: URL? = nil) -> CleanerEnv {
         var notes: [String] = []
@@ -119,13 +133,7 @@ enum CleanerDiscovery {
 
         var roots: [URL] = []
         if let home {
-            let candidates = [
-                home.appendingPathComponent("Documents/Data/Application", isDirectory: true),
-                home.appendingPathComponent("LiveContainer/Documents/Data/Application", isDirectory: true),
-                home.appendingPathComponent("LiveContainer/Data/Application", isDirectory: true),
-                home.appendingPathComponent("Data/Application", isDirectory: true),
-            ]
-            for c in candidates where isDirectory(c) {
+            for c in dataRootCandidates(home: home) where isDirectory(c) {
                 let p = c.standardizedFileURL.path
                 if !roots.contains(where: { $0.standardizedFileURL.path == p }) {
                     roots.append(c)
@@ -252,8 +260,9 @@ struct CleanItem: Identifiable, Sendable {
     var id: String { url.standardizedFileURL.path }
 
     // 共享临时区里判不出归属的 .tmp：列出来，但默认不勾，必须由人确认。
+    // 图片视频同理，而且它横跨白名单外的容器，误勾一次就是成片没了。
     var needsConfirm: Bool {
-        inSharedTmp && appName.hasPrefix("共享临时区（所有 app 共用）")
+        category == .media || (inSharedTmp && appName.hasPrefix("共享临时区（所有 app 共用）"))
     }
 }
 
@@ -352,6 +361,12 @@ final class Cleaner {
             notes += sharedVideos.notes
         }
 
+        if categories.contains(.media) {
+            let media = scanMedia()
+            items += media.items
+            notes += media.notes
+        }
+
         var seen = Set<String>()
         let uniqueItems = items.filter { seen.insert($0.id).inserted }
         var seenNote = Set<String>()
@@ -372,6 +387,7 @@ final class Cleaner {
         case .junk: return 0
         case .model: return 1
         case .history: return 2
+        case .media: return 3
         }
     }
 
@@ -636,7 +652,8 @@ final class Cleaner {
         )
     }
 
-    private struct RuleResult {
+    // 不写 private：CleanerMedia.swift 里的 extension 也要返回它。
+    struct RuleResult {
         var items: [CleanItem] = []
         var notes: [String] = []
     }
@@ -1000,6 +1017,16 @@ final class Cleaner {
 
         if item.inSharedTmp {
             guard isInside(url, env.tmpDir) else { return "不在共享临时区里" }
+        } else if item.category == .media {
+            // 图片视频要覆盖白名单外的容器，这里只守目录边界和「确实是 LC 容器」，
+            // 不再要求包名在白名单内；但主体照旧硬挡，能不能删由人在清单里勾。
+            guard let root = item.containerRoot else { return "没有容器身份" }
+            guard isInside(url, root) else { return "不在容器里" }
+            guard let ident = CleanerDiscovery.containerIdentifier(root),
+                  !CleanerDiscovery.isForbidden(ident) else {
+                return "不是可清理的 LC 容器（没有 plist，或是 LiveContainer / SideStore 本体）"
+            }
+            guard Self.isMediaName(url.lastPathComponent) else { return "后缀不是图片／视频" }
         } else {
             guard let root = item.containerRoot else { return "没有容器身份" }
             guard isInside(url, root) else { return "不在容器里" }

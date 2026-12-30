@@ -476,6 +476,124 @@ check(exists(nights.appendingPathComponent("20260103-000000")), "历史删除：
 check(exists(nights.appendingPathComponent("20260104-000000")), "历史删除：最新 3 晚保留（04）")
 check(exists(nights.appendingPathComponent("20260105-000000")), "历史删除：最新 3 晚保留（05）")
 
+// MARK: 图片与视频
+
+// 现场再补一个「装了但不在白名单」的客人容器：媒体这一类要能覆盖它。
+let guest = dataRoot.appendingPathComponent("77777777-GUEST", isDirectory: true)
+writePlist(["appIdentifier": "com.example.guest"], to: guest.appendingPathComponent("LCContainerInfo.plist"))
+let guestDocs = guest.appendingPathComponent("Documents", isDirectory: true)
+let guestShot = guestDocs.appendingPathComponent("shot.PNG")
+let guestClip = guestDocs.appendingPathComponent("take.mov")
+let guestFresh = guestDocs.appendingPathComponent("fresh.jpg")
+let guestDeep = guestDocs.appendingPathComponent("sub/deep.heic")
+let guestMemo = guestDocs.appendingPathComponent("memo.txt")
+writeText("x", to: guestShot)
+writeText("x", to: guestClip)
+writeText("x", to: guestFresh)   // 不做旧：媒体不限时间，刚出的片子也要列
+writeText("x", to: guestDeep)
+writeText("x", to: guestMemo)
+makeOld(guestShot, hours: 1)
+makeOld(guestClip, hours: 1)
+
+let orphanShot = orphan.appendingPathComponent("Documents/orphan.png")
+let lcShot = liveContainer.appendingPathComponent("Documents/lc_shot.png")
+let sideShot = sideStore.appendingPathComponent("Documents/side_shot.png")
+let appIcon = guestDocs.appendingPathComponent("Tool.app/icon.png")
+let modelShot = currentArc.appendingPathComponent("Data/inside.png")
+writeText("x", to: orphanShot)
+writeText("x", to: lcShot)
+writeText("x", to: sideShot)
+writeText("x", to: appIcon)
+writeText("x", to: modelShot)
+
+let mediaScan = cleaner.scan(categories: [.media], historyDays: 30)
+let mediaPaths = Set(mediaScan.items.map { $0.url.standardizedFileURL.path })
+check(mediaPaths.contains(guestShot.path), "媒体：白名单外容器的图片进清单（大写后缀也认）")
+check(mediaPaths.contains(guestClip.path), "媒体：白名单外容器的视频进清单")
+check(mediaPaths.contains(guestFresh.path), "媒体：刚生成的图片也列，不限时间")
+check(mediaPaths.contains(guestDeep.path), "媒体：子目录里的图片进清单")
+check(!mediaPaths.contains(guestMemo.path), "媒体：文本文件不进清单")
+check(!mediaPaths.contains(orphanShot.path), "媒体：无 plist 容器的图片不列")
+check(!mediaPaths.contains(lcShot.path), "安全：LiveContainer 自己的图片不列")
+check(!mediaPaths.contains(sideShot.path), "安全：SideStore 自己的图片不列")
+check(!mediaPaths.contains(appIcon.path), "媒体：.app 内部的图片不进清单")
+check(!mediaPaths.contains(modelShot.path), "媒体：模型包内部的图片不进清单")
+check(mediaScan.items.allSatisfy { $0.needsConfirm }, "媒体：一律要手动确认，不默认勾选")
+check(mediaScan.items.allSatisfy { $0.category == .media }, "媒体：类别都是图片与视频")
+let withoutMedia = cleaner.scan(categories: [.junk, .model, .history], historyDays: 30)
+check(!withoutMedia.items.contains { $0.category == .media }, "媒体：没勾这一类时一条都不列")
+
+// 只勾图片和截图，不勾 take.mov：验证「勾了才删」。
+let chosenMedia = mediaScan.items.filter {
+    $0.url.standardizedFileURL.path.hasPrefix(guest.standardizedFileURL.path)
+        && $0.url.lastPathComponent != "take.mov"
+}
+check(chosenMedia.count >= 3, "媒体：夹具里至少列出截图三项（实际 \(chosenMedia.count)）")
+let mediaOutcome = cleaner.delete(items: chosenMedia, categories: [.media], historyDays: 30)
+check(mediaOutcome.deleted == chosenMedia.count, "媒体删除：勾了的都删掉（\(mediaOutcome.deleted)/\(chosenMedia.count)）")
+check(mediaOutcome.failed == 0, "媒体删除：白名单外容器没有被安全闸门误挡")
+check(!exists(guestShot) && !exists(guestFresh) && !exists(guestDeep), "媒体删除：勾了的图片没了")
+check(exists(guestClip), "媒体删除：没勾的视频还在")
+check(exists(guestMemo), "媒体删除：文本文件还在")
+
+// 伪造三条 media 项：主体容器、无 plist 容器、文本文件冒充图片。重扫闸门必须挡下。
+func fakeMedia(_ url: URL, _ root: URL, _ container: String) -> CleanItem {
+    CleanItem(
+        category: .media, appName: "伪造", bundleID: "", containerName: container,
+        url: url, displayPath: "fake", bytes: 1, note: "fake",
+        isDirectory: false, minAgeHours: 0, inSharedTmp: false, containerRoot: root
+    )
+}
+let fakeOutcome = cleaner.delete(
+    items: [fakeMedia(lcShot, liveContainer, "44444444-LCLC"),
+            fakeMedia(orphanShot, orphan, "66666666-NONE"),
+            fakeMedia(guestMemo, guest, "77777777-GUEST")],
+    categories: [.junk, .model, .media], historyDays: 30
+)
+check(fakeOutcome.deleted == 0, "安全：伪造的媒体项一条都没删")
+check(fakeOutcome.skipped == 3, "安全：伪造项都被重扫闸门拦下（skipped=\(fakeOutcome.skipped)）")
+check(exists(lcShot) && exists(orphanShot) && exists(guestMemo), "安全：主体／无 plist／文本文件都还在")
+
+// MARK: 敏感词
+
+let secretNote = guestDocs.appendingPathComponent("secret.txt")
+writeText("抬头\n我的身份证号是 110101\n尾巴", to: secretNote)
+let cleanNote = guestDocs.appendingPathComponent("clean.txt")
+writeText("今天天气不错\n没有敏感词", to: cleanNote)
+let idLog = swapDocs.appendingPathComponent("ids.log")
+writeText("email: bob@example.com\nuserid 42\nyour id is 7", to: idLog)
+let blob = guestDocs.appendingPathComponent("blob")
+try? Data([0, 1, 2, 0, 3]).write(to: blob)
+
+let textResult = TextScanner(env: env).scan(words: ["身份证", "id"])
+let secretHit = textResult.hits.first { $0.url.lastPathComponent == "secret.txt" }
+check(secretHit != nil, "敏感词：命中的文件被指出来")
+check(secretHit?.word == "身份证", "敏感词：报出中的词")
+check(secretHit?.line == 2, "敏感词：报出行号")
+check(secretHit?.snippet.contains("【身份证】") == true, "敏感词：上下文里把词圈出来")
+check(!textResult.hits.contains { $0.url.lastPathComponent == "clean.txt" }, "敏感词：没命中的文件不进结果")
+let idHits = textResult.hits.filter { $0.url.lastPathComponent == "ids.log" }
+check(idHits.count == 1 && idHits.first?.line == 3, "敏感词：纯英文按整词，userid 不算命中")
+check(!textResult.hits.contains { $0.url.lastPathComponent == "blob" }, "敏感词：带空字节的文件不搜")
+check(textResult.filesScanned >= 3, "敏感词：统计扫过的文件数（\(textResult.filesScanned)）")
+check(textResult.notes.contains { $0.contains("命中") }, "敏感词：说明里带命中数")
+let emptyWords = TextScanner(env: env).scan(words: ["  ", ""])
+check(emptyWords.hits.isEmpty && emptyWords.notes.contains { $0.contains("空") }, "敏感词：词表为空时给提示不乱扫")
+
+let normalized = SensitiveWordStore.normalized(["a", "A", " a ", "", "b"])
+check(normalized == ["a", "b"], "词表：去空白、按小写去重")
+check(SensitiveWordStore.isDefault(SensitiveWordStore.builtin), "词表：默认表认得出是默认")
+if let suite = UserDefaults(suiteName: "cleaner.selftest.\(getpid())") {
+    suite.removeObject(forKey: SensitiveWordStore.defaultsKey)
+    check(SensitiveWordStore.load(suite) == SensitiveWordStore.builtin, "词表：没存过时回默认")
+    SensitiveWordStore.save(["银行卡", " 银行卡 ", "门禁"], suite)
+    check(SensitiveWordStore.load(suite) == ["银行卡", "门禁"], "词表：存过之后能读回来")
+    SensitiveWordStore.save(SensitiveWordStore.builtin, suite)
+    check(suite.dictionaryRepresentation()[SensitiveWordStore.defaultsKey] == nil, "词表：改回默认时清掉存档")
+} else {
+    check(false, "词表：拿得到独立 UserDefaults")
+}
+
 // MARK: 发电脑 / 取回结论
 
 let reportItem = CleanItem(

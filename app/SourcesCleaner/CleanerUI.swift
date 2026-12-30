@@ -31,8 +31,18 @@ final class CleanerModel: ObservableObject {
     @Published private(set) var pcBusy = false
     @Published private(set) var pcStatus = ""
 
+    // 敏感词搜索是独立一趟，不跟清理清单的勾选／删除混在一起。
+    @Published private(set) var textHits: [SensitiveHit] = []
+    @Published private(set) var textNotes: [String] = []
+    @Published private(set) var textScanning = false
+    @Published private(set) var textHasRun = false
+    @Published var sensitiveWords: [String] = SensitiveWordStore.load()
+    @Published var showWordEditor = false
+
     private var scanTask: Task<Void, Never>?
+    private var textTask: Task<Void, Never>?
     private var generation = 0
+    private var textGeneration = 0
 
     init() {
         env = CleanerDiscovery.discover()
@@ -146,6 +156,46 @@ final class CleanerModel: ObservableObject {
         }
     }
 
+    var wordsAreDefault: Bool { SensitiveWordStore.isDefault(sensitiveWords) }
+
+    func saveWords(_ words: [String]) {
+        let cleaned = SensitiveWordStore.normalized(words)
+        sensitiveWords = cleaned.isEmpty ? SensitiveWordStore.builtin : cleaned
+        SensitiveWordStore.save(sensitiveWords)
+        textHits = []
+        textNotes = []
+        textHasRun = false
+    }
+
+    func runTextScan() {
+        guard !textScanning else { return }
+        textGeneration += 1
+        let gen = textGeneration
+        textTask?.cancel()
+        textScanning = true
+        let words = sensitiveWords
+        let env = self.env
+        textTask = Task.detached(priority: .userInitiated) { [weak self] in
+            let result = TextScanner(env: env).scan(words: words)
+            await MainActor.run {
+                guard let self, gen == self.textGeneration else { return }
+                self.textHits = result.hits
+                self.textNotes = result.notes
+                self.textScanning = false
+                self.textHasRun = true
+            }
+        }
+    }
+
+    func clearTextHits() {
+        textTask?.cancel()
+        textGeneration += 1
+        textHits = []
+        textNotes = []
+        textScanning = false
+        textHasRun = false
+    }
+
     func count(_ cat: CleanCategory) -> Int {
         items.reduce(0) { $0 + ($1.category == cat ? 1 : 0) }
     }
@@ -224,6 +274,29 @@ struct CleanerRootView: View {
         return dict.keys.sorted().map { AppGroup(name: $0, items: dict[$0] ?? []) }
     }
 
+    private struct FileHits: Identifiable {
+        let path: String
+        let appName: String
+        let container: String
+        let bytes: Int64
+        let hits: [SensitiveHit]
+        var id: String { path }
+    }
+
+    private var hitGroups: [FileHits] {
+        let dict = Dictionary(grouping: model.textHits, by: { $0.displayPath })
+        return dict.keys.sorted().map { key in
+            let rows = dict[key] ?? []
+            return FileHits(
+                path: key,
+                appName: rows.first?.appName ?? "",
+                container: rows.first?.containerName ?? "",
+                bytes: rows.first?.bytes ?? 0,
+                hits: rows
+            )
+        }
+    }
+
     var body: some View {
         NavigationStack {
             ScrollView {
@@ -234,6 +307,7 @@ struct CleanerRootView: View {
                     if !model.items.isEmpty || model.scanning {
                         listCard
                     }
+                    textCard
                     if !model.notes.isEmpty {
                         notesCard
                     }
@@ -241,7 +315,7 @@ struct CleanerRootView: View {
                         resultCard
                     }
                     safetyCard
-                    Text("清理助手 0.4｜只清你写在 LiveContainer 里的 app，不碰 LiveContainer 和 SideStore 自己的文件")
+                    Text("清理助手 0.5｜垃圾／模型／历史只清你写在 LiveContainer 里的 app；图片视频和敏感词搜索覆盖所有容器，但一个要你手动勾、一个只报不删。都不碰 LiveContainer 和 SideStore 自己的文件")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                         .frame(maxWidth: .infinity, alignment: .center)
@@ -252,6 +326,10 @@ struct CleanerRootView: View {
             .background(Color(.systemGroupedBackground))
             .navigationTitle("清理助手")
             .refreshable { model.scan() }
+            .sheet(isPresented: $model.showWordEditor) {
+                SensitiveWordEditor(initial: model.sensitiveWords) { model.saveWords($0) }
+                    .presentationDetents([.medium, .large])
+            }
             .alert("确认删除这 \(model.selected.count) 项？", isPresented: $model.showDeleteConfirm) {
                 Button("取消", role: .cancel) {}
                 Button("删除", role: .destructive) { model.deleteSelected() }
@@ -615,6 +693,143 @@ struct CleanerRootView: View {
         .disabled(model.deleting)
     }
 
+    // MARK: 敏感词
+
+    private var textCard: some View {
+        GroupBox {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(spacing: 8) {
+                    Label("敏感词搜索", systemImage: "text.magnifyingglass")
+                        .font(.headline)
+                    Spacer()
+                    if model.textScanning {
+                        ProgressView().controlSize(.small)
+                    }
+                }
+                Text("扫所有容器（含白名单外）里的文本文件，只告诉你哪个文件、中了哪个词、在第几行、上下文是什么。这一步不会删任何东西；要删回上面的清单自己勾。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                HStack(spacing: 10) {
+                    Button {
+                        model.runTextScan()
+                    } label: {
+                        Label(model.textScanning ? "搜索中…" : "搜索文本", systemImage: "magnifyingglass")
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(model.textScanning)
+
+                    Button {
+                        model.showWordEditor = true
+                    } label: {
+                        Label("词表 \(model.sensitiveWords.count) 个", systemImage: "list.bullet")
+                    }
+                    .buttonStyle(.bordered)
+                    .disabled(model.textScanning)
+
+                    Spacer()
+
+                    if model.textHasRun && !model.textScanning {
+                        Button("清空") { model.clearTextHits() }
+                            .font(.caption)
+                            .buttonStyle(.borderless)
+                    }
+                }
+
+                if model.wordsAreDefault {
+                    Text("现在是默认 \(SensitiveWordStore.builtin.count) 个词，改成你自己要盯的词更管用。")
+                        .font(.caption2)
+                        .foregroundStyle(.orange)
+                }
+
+                if !model.textNotes.isEmpty {
+                    VStack(alignment: .leading, spacing: 3) {
+                        ForEach(model.textNotes, id: \.self) { note in
+                            Text("• \(note)")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                    }
+                }
+
+                if model.textHasRun && !model.textScanning {
+                    textResultsBlock
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    private var textResultsBlock: some View {
+        Group {
+            if model.textHits.isEmpty {
+                Text("没有命中，这个结果只对这次扫过的文件负责。")
+                    .font(.footnote)
+                    .foregroundStyle(.green)
+            } else {
+                VStack(alignment: .leading, spacing: 10) {
+                    Text("命中 \(model.textHits.count) 处，分布在 \(hitGroups.count) 个文件")
+                        .font(.subheadline.weight(.medium))
+                    LazyVStack(alignment: .leading, spacing: 12) {
+                        ForEach(hitGroups) { group in
+                            hitFileRow(group)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func hitFileRow(_ group: FileHits) -> some View {
+        VStack(alignment: .leading, spacing: 5) {
+            HStack(alignment: .top, spacing: 6) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .font(.caption)
+                    .foregroundStyle(.red)
+                Text(group.path)
+                    .font(.caption.monospaced())
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 4)
+                Text(CleanFormat.bytes(group.bytes))
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
+            Text("\(group.appName)｜容器 \(String(group.container.prefix(8)))｜\(group.hits.count) 处")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+            ForEach(group.hits) { hit in
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 6) {
+                        Text(hit.word)
+                            .font(.caption2)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1)
+                            .background(Color.red.opacity(0.14))
+                            .foregroundStyle(.red)
+                            .clipShape(Capsule())
+                        Text("第 \(hit.line) 行")
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                    }
+                    Text(hit.snippet)
+                        .font(.caption2.monospaced())
+                        .foregroundStyle(.primary)
+                        .textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .padding(.leading, 18)
+            }
+        }
+        .padding(8)
+        .background(Color(.secondarySystemGroupedBackground))
+        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+    }
+
     // MARK: 说明与回执
 
     private var notesCard: some View {
@@ -663,7 +878,7 @@ struct CleanerRootView: View {
                     .font(.headline)
                 bullet("只认白名单里完全相等的包名：com.qoder.hellolc / snorebench / swapbench / vr3d / voice / liveswap。LiveContainer（com.kdt.*）和 SideStore / AltStore（com.SideStore.* / com.rileytestut.*）即使看起来是垃圾也不列、不删。")
                 bullet("容器身份只认 LCContainerInfo.plist 的 appIdentifier；每次删除前重读一次，对不上就跳过。没有这个 plist 的容器不进清单。")
-                bullet("符号链接一律跳过；1 小时内被改过的文件不动，历史文件按天数算。")
+                bullet("符号链接一律跳过；除「图片与视频」外，1 小时内被改过的文件不动，历史文件按天数算。「图片与视频」不限时间，今天的成片也能删，但只删你勾的。")
                 bullet("LC 会把 <容器>/tmp 做成指向共享临时区的符号链接，这种目录只跳过、不跟随，避免同一批文件被扫两遍；只有 app 自己重建的真实 tmp 目录才逐个清。")
                 bullet("共享临时区认 swap_ / vr3d_ / pick_ / cut_ / LiveIn 五个前缀，另外列顶层后缀 .tmp 的中断下载；都要求 6 小时内没有改动。名字里带 livecontainer / sidestore / altstore 的一律不列。")
                 bullet("容器 Documents 和 Library/Caches 里散落的 .tmp 只删文件；voice_models、nights、samples、swap_idents 和 .mlpackage / .mlmodelc 内部不进去。")
@@ -671,6 +886,8 @@ struct CleanerRootView: View {
                 bullet("换脸只删非当前版本的模型包和编译缓存；fsx_arc / fsx_swap、version.txt、chain.txt、archive.part、swap_idents 和语音模型目录都保留，避免重复下载。")
                 bullet("删除前会按同一套规则重新扫描，只有仍然在清单里的路径才会被删；删掉的文件不进系统「最近删除」。")
                 bullet("「发到电脑」只发清单（路径、大小、时间），不发文件内容。电脑回的「保留／可删／待定」只标在行上，app 不会照着自动删；要删还是人核对后按「删除勾选」，删除时照样重扫和复核容器身份。")
+                bullet("「图片与视频」是手动档：它按后缀递归列 LC 下所有容器的图片和视频，包括白名单外的容器，而且一律不默认勾选，只有你自己勾了才进删除名单。删除复核对这个类别只守三条——必须在容器里、必须是 LC 容器目录、后缀必须真是图片／视频，不查白名单。LiveContainer 和 SideStore 本体仍被硬挡。")
+                bullet("敏感词搜索只读文本、只报位置：扫所有容器的 .txt/.log/.json/.md/.csv/.plist 等（含无后缀的小文件，超过 2 MB 跳过，带空字节的二进制跳过），命中的文件、词、行号和上下文列给你看，不会因此删任何文件，也不会把内容发到电脑。搜到的内容里可能带隐私，别截图外传。")
             }
             .frame(maxWidth: .infinity, alignment: .leading)
         }
@@ -685,5 +902,99 @@ struct CleanerRootView: View {
                 .fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: .infinity, alignment: .leading)
         }
+    }
+}
+
+// 词表编辑：增删都在这里，存 UserDefaults，重装 app 才回默认。
+struct SensitiveWordEditor: View {
+    @Environment(\.dismiss) private var dismiss
+    @State private var words: [String]
+    @State private var draft = ""
+    private let onSave: ([String]) -> Void
+
+    init(initial: [String], onSave: @escaping ([String]) -> Void) {
+        _words = State(initialValue: initial)
+        self.onSave = onSave
+    }
+
+    private var pieces: [String] {
+        draft.split { $0.isNewline || $0 == "," || $0 == "，" || $0 == "、" || $0 == " " }
+            .map { String($0) }
+            .filter { !$0.isEmpty }
+    }
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section {
+                    HStack {
+                        TextField("加一个词", text: $draft)
+                            .submitLabel(.done)
+                            .onSubmit { add() }
+                        Button("添加") { add() }
+                            .disabled(pieces.isEmpty)
+                    }
+                    Text("粘贴一串也行，空格、逗号、换行都会拆开。中文按包含算；纯英文数字按整词匹配，搜 id 不会命中 video。")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                } header: {
+                    Text("添加")
+                }
+
+                Section {
+                    if words.isEmpty {
+                        Text("空的。留空保存就用默认那份。")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    }
+                    ForEach(Array(words.enumerated()), id: \.offset) { pair in
+                        HStack(spacing: 10) {
+                            Text(pair.element)
+                                .font(.subheadline)
+                            Spacer()
+                            Button {
+                                words.remove(at: pair.offset)
+                            } label: {
+                                Image(systemName: "minus.circle.fill")
+                                    .foregroundStyle(.red)
+                            }
+                            .buttonStyle(.borderless)
+                        }
+                    }
+                } header: {
+                    Text("当前 \(words.count) 个")
+                } footer: {
+                    VStack(alignment: .leading, spacing: 6) {
+                        if SensitiveWordStore.normalized(words).count != words.count {
+                            Text("有重复，保存时自动合并。")
+                        }
+                        Button("恢复默认列表") { words = SensitiveWordStore.builtin }
+                            .font(.footnote)
+                    }
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                }
+            }
+            .navigationTitle("敏感词表")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("保存") {
+                        onSave(words)
+                        dismiss()
+                    }
+                }
+            }
+        }
+    }
+
+    private func add() {
+        let found = pieces
+        guard !found.isEmpty else { return }
+        words.append(contentsOf: found)
+        draft = ""
     }
 }

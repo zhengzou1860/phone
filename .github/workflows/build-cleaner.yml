@@ -37,8 +37,12 @@ jobs:
           set -o pipefail
           rec() { tee -a /tmp/selftest.log; }
           touch /tmp/selftest.log /tmp/build.log
+          # 只编引擎文件：CleanerUI / CleanerApp 是 SwiftUI＋iOS 专属 API，在 macOS 上编不过。
+          # 用 ls 收而不是手列，免得新加的引擎文件悄悄没被自检跑过。
+          SRCS=$(ls app/SourcesCleaner/*.swift | grep -vE 'CleanerUI\.swift|CleanerApp\.swift')
+          echo "自检源码：$SRCS" | rec
           xcrun swiftc -swift-version 5 -O \
-            app/SourcesCleaner/CleanerCore.swift \
+            $SRCS \
             ci/cleanerselftest/main.swift \
             -o /tmp/cleanertest 2>&1 | rec
           if [ ! -x /tmp/cleanertest ]; then echo "CLEANER-VERDICT FAIL 自检没编出来，见上面编译错" | rec; exit 1; fi

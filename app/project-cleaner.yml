@@ -23,8 +23,8 @@ targets:
         CFBundleExecutable: CleanerBench
         CFBundleIdentifier: com.qoder.cleaner
         CFBundlePackageType: APPL
-        CFBundleShortVersionString: "0.4"
-        CFBundleVersion: "4"
+        CFBundleShortVersionString: "0.5"
+        CFBundleVersion: "5"
         CFBundleInfoDictionaryVersion: "6.0"
         NSAppTransportSecurity:
           NSAllowsArbitraryLoads: true
