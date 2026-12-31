@@ -2194,9 +2194,9 @@ struct ContentView: View {
         lipPreview.unload()
         let rate = speed
         if voiceOnly {
-            VoiceJournal.line(String(format: "点「只对源视频换声」源=%@ 样本=「%@」音高 %+.0f 半音／去男声 %@",
+            VoiceJournal.line(String(format: "点「只对源视频换声」源=%@ 样本=「%@」音高 %+.0f 半音／语速 %.2f×／去男声 %@",
                                      video.lastPathComponent, sample.info.name,
-                                     semitones, dropMale ? "开" : "关"))
+                                     semitones, rate, dropMale ? "开" : "关"))
         } else {
             let driverName = mode == .audio ? (audio?.lastPathComponent ?? "-") : "文字 \(text.count) 字"
             VoiceJournal.line(String(format: "点「用样本声音驱动并改嘴」源=%@ 样本=「%@」驱动=%@（%@）音高 %+.0f 半音／语速 %.2f×／去男声 %@",
@@ -2220,6 +2220,7 @@ struct ContentView: View {
                     let r = try await eng.processVideo(inputVideo: video, sample: sample, refWav: nil,
                                                        outputVideo: output,
                                                        pitchCents: semitones * 100.0,
+                                                       rate: rate,
                                                        dropMale: dropMale,
                                                        onStage: { txt in
                         DispatchQueue.main.async { lipStatus = "换声：" + txt }

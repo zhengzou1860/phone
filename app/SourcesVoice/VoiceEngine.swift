@@ -387,7 +387,8 @@ final class VoiceEngine {
     /// 音色来源和 `readNovel` 一样只有两条，且必须有：视频里那个人本来就有的嗓子就是「自转换」，
     /// 转给自己听没意义。
     func processVideo(inputVideo: URL, sample: SampleStore.Sample?, refWav: URL?,
-                      outputVideo: URL, pitchCents: Double = 0.0, dropMale: Bool = false,
+                      outputVideo: URL, pitchCents: Double = 0.0, rate: Double = 1.0,
+                      dropMale: Bool = false,
                       onStage: @escaping (String) -> Void = { VoiceJournal.line($0) }) async throws -> VideoResult {
         let dir = modelDir
         return try await Task.detached(priority: .userInitiated) {
@@ -401,7 +402,8 @@ final class VoiceEngine {
                 throw ChainError.input("既没在清单里选样本，也没有参考音频（视频这条路没有自转换）")
             }
             let info = VideoClip.probe(inputVideo)
-            VoiceJournal.line("VoiceEngine 视频换声开始 \(name) / \(how)／\(info.line)")
+            VoiceJournal.line(String(format: "VoiceEngine 视频换声开始 %@ / %@／语速 %.2f×／%@",
+                                     name, how, rate, info.line))
             guard info.hasVideo else { throw ChainError.input("\(name) 里没有画面轨") }
             guard info.hasAudio else { throw ChainError.input("\(name) 里没有音轨") }
 
@@ -451,28 +453,31 @@ final class VoiceEngine {
             let writer = try AudioProcessor.WAVWriter(url: chainWav)
             let (passes, outSamples) = try VoiceEngine.runSegments(
                 driver: driver, parts: parts, source: source, writer: writer,
-                pitchCents: pitchCents, blank: blank, onStage: onStage)
+                pitchCents: pitchCents, rate: rate, blank: blank, onStage: onStage)
             try writer.finish()
             let convSecs = Double(outSamples) / AudioProcessor.sampleRate
 
-            // 对齐：把整条拉伸回源的长度。倍率 = 输出长 / 源长，>1 就是念得比源快 ⇒ 加快（变短）。
-            var fitSecs = convSecs
-            var rate = 1.0
+            // 对齐：语速已由 runSegments 拉伸完，这里只把模型造成的残余偏差拉回「源长÷语速」；
+            // 不能再拉回源长，否则用户设的语速就被整条对齐抵消了。
             let want = source.count
-            let skew = want > 0 ? (Double(outSamples) - Double(want)) / Double(want) : 0
+            let expected = Double(want) / max(0.1, rate)
+            var fitSecs = convSecs
+            var fitScale = 1.0
+            let skew = expected > 0 ? (Double(outSamples) - expected) / expected : 0
             var stretched: [Float]? = nil
             if abs(skew) > 0.0005 {
-                rate = 1.0 + skew
-                onStage(String(format: "对齐：链子输出比源长 %.2f%% ⇒ 整条按 %.5f 拉伸", skew * 100, rate))
-                let s = PostProcessor.timeStretch(try AudioProcessor.loadWAV16K(chainWav), rate: rate)
+                fitScale = 1.0 + skew
+                onStage(String(format: "对齐：链子输出比预期长 %.2f%% ⇒ 整条按 %.5f 拉伸", skew * 100, fitScale))
+                let s = PostProcessor.timeStretch(try AudioProcessor.loadWAV16K(chainWav), rate: fitScale)
                 stretched = s
                 VoiceJournal.line("清晰度 对齐拉伸后：" + AudioProcessor.clarityText(s))
                 fitSecs = Double(s.count) / AudioProcessor.sampleRate
-                VoiceJournal.line(String(format: "对齐完成：%.2f s → %.2f s（源 %.2f s，倍率 %.5f，残差 %.3f s）",
-                                         convSecs, fitSecs, Double(want) / AudioProcessor.sampleRate,
-                                         rate, fitSecs - Double(want) / AudioProcessor.sampleRate))
+                VoiceJournal.line(String(format: "对齐完成：%.2f s → %.2f s（预期 %.2f s／源 %.2f s／语速 %.2f×，倍率 %.5f，残差 %.3f s）",
+                                         convSecs, fitSecs, expected / AudioProcessor.sampleRate,
+                                         Double(want) / AudioProcessor.sampleRate, rate,
+                                         fitScale, fitSecs - expected / AudioProcessor.sampleRate))
             } else {
-                VoiceJournal.line(String(format: "对齐跳过：链子输出与源只差 %.4f%%（阈值 0.05%%）⇒ 直接用 %@",
+                VoiceJournal.line(String(format: "对齐跳过：链子输出与预期只差 %.4f%%（阈值 0.05%%）⇒ 直接用 %@",
                                          skew * 100, chainWav.lastPathComponent))
             }
 
@@ -505,7 +510,7 @@ final class VoiceEngine {
                                      landed.lastPathComponent,
                                      Double(won.bytes) / 1_048_576))
             return VideoResult(sourceSeconds: Double(source.count) / AudioProcessor.sampleRate,
-                               convertedSeconds: convSecs, fitSeconds: fitSecs, fitRate: rate,
+                               convertedSeconds: convSecs, fitSeconds: fitSecs, fitRate: fitScale,
                                passes: passes, mux: won, gateSeconds: gateSecs, outURL: landed)
         }.value
     }
