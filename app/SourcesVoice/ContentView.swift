@@ -254,42 +254,75 @@ struct ContentView: View {
     /// 加上下面的历史文件／日志两格（这两格不分标签 —— 模型没下好时留下的录音照样要能删）。
     @ViewBuilder
     private var soundTab: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 20) {
-                modelSection
-                if case .downloaded = models.state {
-                    audioSlot("① 源音频（要转换的那段）", rec: srcRec,
-                              url: $sourceURL, slot: .source)
-                    refSlot
-                    sampleList()
-                    paramSection
-                    if !pickNote.isEmpty {
-                        Text(pickNote).font(.caption).foregroundColor(.secondary)
+        ScrollViewReader { proxy in
+            ScrollView {
+                VStack(alignment: .leading, spacing: 20) {
+                    modelSection
+                    if case .downloaded = models.state {
+                        audioSlot("① 源音频（要转换的那段）", rec: srcRec,
+                                  url: $sourceURL, slot: .source)
+                        refSlot
+                        sampleList()
+                        paramSection
+                        if !pickNote.isEmpty {
+                            Text(pickNote).font(.caption).foregroundColor(.secondary)
+                        }
+                        convertSection
+                        novelSection
+                        chatSection
                     }
-                    convertSection
-                    novelSection
-                    chatSection
+                    // 放在 if 外面：模型没下（或像 0.1/24 那样被误删）时，留下的录音照样要能删。
+                    historySection
+                    debugSection
+                    if novelEditing {
+                        Color.clear.frame(height: 260)
+                    }
                 }
-                // 放在 if 外面：模型没下（或像 0.1/24 那样被误删）时，留下的录音照样要能删。
-                historySection
-                debugSection
+                .padding()
             }
-            .padding()
+            // 往下拖也能收键盘（⑥ 那一页同一个做法）。光靠它不够：拖不动的时候还得有「完成」。
+            .scrollDismissesKeyboard(.immediately)
+            .onChange(of: novelEditing) { _, editing in
+                guard editing else { return }
+                withAnimation(.easeInOut(duration: 0.2)) {
+                    proxy.scrollTo("novelEditor", anchor: .top)
+                }
+                // 等键盘弹出、安全区收完再对齐一次，免得第一次滚到的是旧视口
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                    withAnimation(.easeInOut(duration: 0.2)) {
+                        proxy.scrollTo("novelEditor", anchor: .top)
+                    }
+                }
+            }
         }
-        // 往下拖也能收键盘（⑥ 那一页同一个做法）。光靠它不够：拖不动的时候还得有「完成」。
-        .scrollDismissesKeyboard(.immediately)
     }
 
     /// 「视频」标签：全部走改嘴 —— ① 选视频 → ② 选声音样本 → ③ 选驱动。
     @ViewBuilder
     private var videoTab: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 20) {
-                lipSyncSection
+        ScrollViewReader { proxy in
+            ScrollView {
+                VStack(alignment: .leading, spacing: 20) {
+                    lipSyncSection
+                    if lipEditing {
+                        Color.clear.frame(height: 260)
+                    }
+                }
+                .padding()
             }
-            .padding()
+            .scrollDismissesKeyboard(.immediately)
+            .onChange(of: lipEditing) { _, editing in
+                guard editing else { return }
+                withAnimation(.easeInOut(duration: 0.2)) {
+                    proxy.scrollTo("lipEditor", anchor: .top)
+                }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                    withAnimation(.easeInOut(duration: 0.2)) {
+                        proxy.scrollTo("lipEditor", anchor: .top)
+                    }
+                }
+            }
         }
-        .scrollDismissesKeyboard(.immediately)
     }
 
     /// 一个呈现七种内容：`.chat` 是 ⑥ 那一整页、`.voice` 是自己铺的嗓音清单、`.history` 是自己铺的历史文件清单、
@@ -1521,14 +1554,6 @@ struct ContentView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.accentColor.opacity(0.5)))
         } else {
-            if novelEditing {
-                HStack {
-                    Spacer()
-                    Button("收起键盘") { hideKeyboard() }
-                        .font(.caption)
-                        .buttonStyle(.bordered)
-                }
-            }
             MarkupTextEditor(text: $novelText,
                              selection: $novelSelection,
                              isFocused: novelEditing,
@@ -1541,6 +1566,15 @@ struct ContentView: View {
                 .frame(height: 170)
                 .padding(6)
                 .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.gray.opacity(0.35)))
+                .id("novelEditor")
+            if novelEditing {
+                HStack {
+                    Spacer()
+                    Button("收起键盘") { hideKeyboard() }
+                        .font(.caption)
+                        .buttonStyle(.bordered)
+                }
+            }
             MarkupToolbar(text: $novelText,
                           selection: $novelSelection,
                           isFocused: novelEditing,
@@ -2001,14 +2035,6 @@ struct ContentView: View {
                     Spacer()
                 }
                 if lipTextFileName.isEmpty {
-                    if lipEditing {
-                        HStack {
-                            Spacer()
-                            Button("收起键盘") { hideKeyboard() }
-                                .font(.caption)
-                                .buttonStyle(.bordered)
-                        }
-                    }
                     MarkupTextEditor(text: $lipText,
                                      selection: $lipSelection,
                                      isFocused: lipEditing,
@@ -2021,6 +2047,15 @@ struct ContentView: View {
                         .frame(height: 150)
                         .padding(6)
                         .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.gray.opacity(0.35)))
+                        .id("lipEditor")
+                    if lipEditing {
+                        HStack {
+                            Spacer()
+                            Button("收起键盘") { hideKeyboard() }
+                                .font(.caption)
+                                .buttonStyle(.bordered)
+                        }
+                    }
                     MarkupToolbar(text: $lipText,
                                   selection: $lipSelection,
                                   isFocused: lipEditing,
