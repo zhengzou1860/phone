@@ -347,6 +347,71 @@ jobs:
             exit 1
           fi
 
+      - name: 自检 Wav2LipMel（改嘴前端数值对拍，不过不出包）
+        run: |
+          set +e
+          L=/tmp/w2l/step.log
+          rm -rf /tmp/w2l && mkdir -p /tmp/w2l
+          ios=$(xcrun --sdk iphoneos --show-sdk-path)
+          FX="$GITHUB_WORKSPACE/app/SourcesVoice/Fixtures"
+          { echo "=== swift version ==="; swiftc --version;
+            echo "=== fixtures ==="; ls -l "$FX/wav2lip_mel_expect.f32"; } > $L 2>&1
+
+          cat > /tmp/w2l/main.swift <<'SW'
+          import Foundation
+
+          func floats(_ name: String) -> [Float]? {
+              let url = URL(fileURLWithPath: CommandLine.arguments[1]).appendingPathComponent(name)
+              guard let data = try? Data(contentsOf: url) else { return nil }
+              let n = data.count / MemoryLayout<Float>.size
+              guard n > 0 else { return nil }
+              var out = [Float](repeating: 0, count: n)
+              data.withUnsafeBytes { raw in
+                  for i in 0..<n { out[i] = raw.loadUnaligned(fromByteOffset: i * 4, as: Float.self) }
+              }
+              return out
+          }
+
+          guard let wave = floats("synth16k_scaled.f32"),
+                let exp = floats("wav2lip_mel_expect.f32") else {
+              print("FAIL fixture 读不到"); exit(3)
+          }
+          let t0 = Date()
+          let got = Wav2LipMel.mel(wave.map { $0 / 32768.0 })
+          let ms = Int(Date().timeIntervalSince(t0) * 1000)
+          var bad = 0
+          if got.count == exp.count, !got.isEmpty {
+              var d: Float = 0
+              for i in 0..<got.count { let v = abs(got[i] - exp[i]); if v > d { d = v } }
+              print("WAV2LIP_MEL frames=\(got.count / 80) expect=\(exp.count / 80) max_abs=\(String(format: "%.4g", d)) 用时\(ms)ms")
+              if !(d < 5e-3) { bad += 1 }
+          } else {
+              print("WAV2LIP_MEL 帧数对不上 got=\(got.count) expect=\(exp.count)"); bad += 1
+          }
+          print("W2L-BAD=\(bad)")
+          exit(bad == 0 ? 0 : 2)
+          SW
+          echo "=== main.swift 写了 ===" >> $L
+
+          swiftc -typecheck -sdk "$ios" -target arm64-apple-ios18.0 \
+            "$GITHUB_WORKSPACE/app/SourcesVoice/MelFrontEnd.swift" \
+            "$GITHUB_WORKSPACE/app/SourcesVoice/Wav2LipMel.swift" >> $L 2>&1
+          echo "=== iOS typecheck rc=$? ===" >> $L
+
+          swiftc -O -o /tmp/w2l/w2l_test \
+            "$GITHUB_WORKSPACE/app/SourcesVoice/MelFrontEnd.swift" \
+            "$GITHUB_WORKSPACE/app/SourcesVoice/Wav2LipMel.swift" /tmp/w2l/main.swift >> $L 2>&1
+          echo "=== swiftc(macos) rc=$? ===" >> $L
+
+          /tmp/w2l/w2l_test "$FX" >> $L 2>&1
+          echo "=== w2l_test rc=$? ===" >> $L
+          cat $L
+          bad=$(grep -o 'W2L-BAD=[0-9]*' /tmp/w2l/step.log | tail -1 | cut -d= -f2)
+          if [ "$bad" != "0" ]; then
+            echo "Wav2LipMel 数值自检没过，不出 IPA"
+            exit 1
+          fi
+
       - name: 自检 TextChunker（长文本切片，不过不出包）
         run: |
           set +e
@@ -607,6 +672,7 @@ jobs:
           cd /tmp
           { echo "### 自检 ZipExtractor（step.log）"; cat /tmp/zt/step.log 2>/dev/null || echo "(未跑或空)";
             echo; echo "### 自检 MelFrontEnd（step.log）"; cat /tmp/fe/step.log 2>/dev/null || echo "(未跑或空)";
+            echo; echo "### 自检 Wav2LipMel（step.log）"; cat /tmp/w2l/step.log 2>/dev/null || echo "(未跑或空)";
             echo; echo "### 自检 TextChunker（step.log）"; cat /tmp/tc/step.log 2>/dev/null || echo "(未跑或空)";
             echo; echo "### 自检 OrtShim + Swift 互操作（step.log）"; cat /tmp/ot/step.log 2>/dev/null || echo "(未跑或空)";
             echo; echo "### llama.cpp 构建日志"; cat /tmp/llama-build.log 2>/dev/null || echo "(未跑或空)";

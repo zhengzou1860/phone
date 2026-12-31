@@ -133,6 +133,7 @@ final class VoiceAppDelegate: NSObject, UIApplicationDelegate {
     func application(_ application: UIApplication,
                      didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
         _ = ModelDownload.shared.attach()
+        _ = LipModelDownload.shared.attach()
         // 没有 Mac 可看崩溃报告 ⇒ AVFoundation 那类 ObjC 异常在死之前先把原因落到磁盘日志。
         // 只写盘、不指望网络：进程当场死，发不出去了；下次「发到电脑」整份文件会带走。
         NSSetUncaughtExceptionHandler { ex in
@@ -156,6 +157,10 @@ final class VoiceAppDelegate: NSObject, UIApplicationDelegate {
                      handleEventsForBackgroundURLSession identifier: String,
                      completionHandler: @escaping () -> Void) {
         VoiceJournal.line("系统交付 background 事件：\(identifier)")
-        ModelDownload.shared.takeOver(completionHandler)
+        if identifier == LipModelDownload.identifier {
+            LipModelDownload.shared.takeOver(completionHandler)
+        } else {
+            ModelDownload.shared.takeOver(completionHandler)
+        }
     }
 }

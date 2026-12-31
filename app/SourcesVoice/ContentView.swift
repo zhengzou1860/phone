@@ -11,6 +11,7 @@ enum PickSlot: String, Identifiable {
     case source
     case ref
     case text
+    case lipAudio
     case video
     /// 也借用这一个呈现：嗓音清单页（不是文件选择，见 body 里那个 if）。
     case voice
@@ -23,6 +24,7 @@ enum PickSlot: String, Identifiable {
 
 struct ContentView: View {
     @StateObject private var models = ModelManager()
+    @StateObject private var lipModel = LipModelManager()
     @StateObject private var srcRec = AudioEngine()
     @StateObject private var refRec = AudioEngine()
     /// 「配音」那一格自己一支麦克风、自己一台画面泵：和 ①② 那两支互不相干，
@@ -130,6 +132,14 @@ struct ContentView: View {
     /// 和音频那条的 `showShare` 分开：一个开关同时挂两个 sheet，弹起来的是哪一个全看 SwiftUI 的心情。
     @State private var showVideoShare = false
 
+    // 离线改嘴：源视频共用一个 videoURL，驱动音频单独一格；成片时长跟源视频画面轨走。
+    @State private var lipAudioURL: URL?
+    @State private var isLipping = false
+    @State private var lipStatus = ""
+    @State private var lipNote = ""
+    @State private var lipOutURL: URL?
+    @State private var showLipShare = false
+
     // 配音：画面静音从头放，他对着画面自己念；念完那一条录音进链换成选中样本的音色，再装回原画面。
     /// 停下来那一刻的录音。转换用的就是它（重录会另存一条，这里只指最后停下来的那条）。
     @State private var voRecURL: URL?
@@ -170,6 +180,7 @@ struct ContentView: View {
                 voiceRows = SystemTTS.voiceRows()
                 logVoiceRows()
                 models.check()
+                lipModel.check()
             }
         }
         // 一个呈现给三个槽。fileImporter 换成自己包的 picker：
@@ -195,11 +206,14 @@ struct ContentView: View {
         }
         // ⑥ 那一页看不见这边的 @State，所以主页面这四条一开跑就把互斥位写过去
         .onChange(of: localChainBusy) { chainGate.main = localChainBusy }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.willEnterForegroundNotification)) { _ in
+            lipModel.check()
+        }
     }
 
-    /// 链子这一头（① 转换／② 生成样本／④ 读小说／⑤ 视频／⑤ 配音／⑤ 改台词重配）在不在跑。录音不算：那条不载图。
+    /// 链子这一头（① 转换／② 生成样本／④ 读小说／⑤ 视频／⑤ 配音／⑤ 改台词重配／⑤ 改嘴）在不在跑。录音不算：那条不载图。
     private var localChainBusy: Bool {
-        isConverting || isMakingSample || isReading || isVideoing || dubBusy || voBusy
+        isConverting || isMakingSample || isReading || isVideoing || dubBusy || voBusy || isLipping
     }
 
     /// 收键盘。`TextEditor` 是多行的，回车只会换行、不会收；ScrollView 里点空白也不收
@@ -271,7 +285,11 @@ struct ContentView: View {
                     Text("模型还没下好：换声和配音都要用它。去「声音」标签第一格点「下载模型」（581 MB）。")
                         .font(.body)
                         .foregroundColor(.secondary)
+                    if !pickNote.isEmpty {
+                        Text(pickNote).font(.caption).foregroundColor(.secondary)
+                    }
                 }
+                lipSyncSection
             }
             .padding()
         }
@@ -305,7 +323,13 @@ struct ContentView: View {
                     loadNovelFile(url)
                 } else {
                     let got = copyIn(url)
-                    if slot == .source { sourceURL = got } else { refURL = got }
+                    if slot == .source {
+                        sourceURL = got
+                    } else if slot == .lipAudio {
+                        lipAudioURL = got
+                    } else {
+                        refURL = got
+                    }
                 }
             }, onCancel: { msg in
                 pickNote = "没选成：" + msg
@@ -951,6 +975,11 @@ struct ContentView: View {
         voOutURL = nil
         voNote = ""
         voStatus = ""
+        // 改嘴的驱动音频如果指的就是上一条源视频，跟着清掉；成片也作废（不是这一条的画面）。
+        if let old = videoURL, lipAudioURL == old { lipAudioURL = nil }
+        lipOutURL = nil
+        lipStatus = ""
+        lipNote = ""
         if !videoScript.isEmpty {
             VoiceJournal.line("这份稿子从这台手机上取回（\(videoScript.count) 字／\(scriptAnchors.count) 个起点）键=\(scriptKey(dest, true))")
         }
@@ -1130,7 +1159,7 @@ struct ContentView: View {
     private var currentPaths: Set<String> {
         var s = Set<String>()
         for u in [sourceURL, refURL, outputURL, novelOutURL, rawTTSURL, videoURL, videoOutURL,
-                  voRecURL, voOutURL] {
+                  lipAudioURL, lipOutURL, voRecURL, voOutURL] {
             if let u = u { s.insert(u.path) }
         }
         return s
@@ -1174,6 +1203,8 @@ struct ContentView: View {
             voOutURL = nil
         }
         if let u = videoOutURL, paths.contains(u.path) { videoOutURL = nil }
+        if let u = lipAudioURL, paths.contains(u.path) { lipAudioURL = nil }
+        if let u = lipOutURL, paths.contains(u.path) { lipOutURL = nil }
         if let u = voRecURL, paths.contains(u.path) { voRecURL = nil }
         if let u = voOutURL, paths.contains(u.path) { voOutURL = nil }
     }
@@ -1590,7 +1621,7 @@ struct ContentView: View {
     /// 六条动作共用的互斥位：任何一条在跑就不许再起点别的（手机上链子一次只吃得起一个）。
     /// ⑥ 在念回答也算一条 —— 它用的是同一套图。
     private var busyAnywhere: Bool {
-        isConverting || isReading || isVideoing || isMakingSample || chainGate.chat
+        isConverting || isReading || isVideoing || isMakingSample || isLipping || chainGate.chat
             || srcRec.isRecording || refRec.isRecording || voRec.isRecording
             || gateBusy || asrBusy || dubBusy || voBusy || voArming
     }
@@ -1740,6 +1771,182 @@ struct ContentView: View {
                     videoNote = "没换成，原因在上面那一行。中间那两份 wav 会留在盘上，下一趟开跑先扫掉，也可以在「历史文件」页删。"
                     history = FileHistory.scan()
                     VoiceJournal.line("视频换声失败：\(error.localizedDescription)")
+                }
+            }
+        }
+    }
+
+    // MARK: - ⑤c 离线改嘴（Wav2Lip 96 ONNX，成片时长跟源视频画面轨一样）
+
+    @ViewBuilder
+    private var lipSyncSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("给视频改嘴（离线，照驱动音频重做嘴型；成片和源视频一样长）").font(.headline)
+
+            switch lipModel.state {
+            case .checking:
+                Text("检查嘴唇模型…").font(.caption).foregroundColor(.secondary)
+            case .ready:
+                Text("嘴唇模型已就绪（145 MB，单独放，不用主模型）").font(.caption).foregroundColor(.secondary)
+            case .downloading:
+                VStack(alignment: .leading, spacing: 4) {
+                    ProgressView(value: lipModel.progress)
+                    if !lipModel.progressText.isEmpty {
+                        Text(lipModel.progressText).font(.caption).foregroundColor(.secondary)
+                    }
+                }
+            case .missing:
+                HStack(spacing: 12) {
+                    Button("下载嘴唇模型（145 MB）") { lipModel.download() }
+                        .buttonStyle(.bordered)
+                    Text("单独下载，不用先下主模型").font(.caption).foregroundColor(.secondary)
+                }
+            case .failed(let msg):
+                HStack(spacing: 12) {
+                    Button("重下嘴唇模型（145 MB）") { lipModel.download() }
+                        .buttonStyle(.bordered)
+                    Text(msg).font(.caption).foregroundColor(.orange)
+                }
+            }
+            if case .failed = lipModel.state {
+                if !lipModel.progressText.isEmpty {
+                    Text(lipModel.progressText).font(.caption).foregroundColor(.secondary)
+                }
+            }
+
+            HStack(spacing: 12) {
+                Button("选视频") {
+                    VoiceJournal.line("点「选视频」槽=video（改嘴）")
+                    pickSlot = .video
+                }
+                .buttonStyle(.bordered)
+                .disabled(busyAnywhere)
+
+                Button("选驱动音频") {
+                    VoiceJournal.line("点「选驱动音频」槽=lipAudio")
+                    pickSlot = .lipAudio
+                }
+                .buttonStyle(.bordered)
+                .disabled(busyAnywhere)
+
+                Button("用源视频原声") {
+                    lipAudioURL = videoURL
+                    VoiceJournal.line("改嘴驱动音频 ← 源视频原声")
+                }
+                .buttonStyle(.bordered)
+                .disabled(videoURL == nil || busyAnywhere)
+            }
+
+            Button(isLipping ? "改嘴中…" : "开始改嘴") { startLip() }
+                .buttonStyle(.borderedProminent)
+                .disabled(videoURL == nil || lipAudioURL == nil || lipModel.modelURL == nil || busyAnywhere)
+
+            if let u = videoURL {
+                let line = videoProbe?.line ?? "体检数没读到（重选一次）"
+                Text("源视频：" + u.lastPathComponent + "／" + line)
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+            } else {
+                Text("源视频：空的。点「选视频」从相册里挑一段。")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+            }
+            if let a = lipAudioURL {
+                if let v = videoURL, a == v {
+                    Text("驱动音频：源视频原声（" + a.lastPathComponent + "）")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                } else {
+                    Text("驱动音频：" + a.lastPathComponent + "（比源视频长就截掉，短就末尾补静音；视频长度不动）")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                }
+            } else {
+                Text("驱动音频：空的。点「选驱动音频」挑一段，或点「用源视频原声」。")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+            }
+
+            HelpFold("改嘴说明") {
+                Text("离线在手机 CPU 上跑 Wav2Lip 96 ONNX，只找画面里最大的那张脸；嘴型按音频重做，画质会偏糊、中文以基础口型为主，个人自用/非商用。成片画面重新编码成 H.264，时长/帧时间线严格跟源视频走：驱动音频长了截掉、短了末尾补静音，不会为了迁就音频改视频长度。手机 CPU 逐帧推理比较慢，先拿短片试；跑的时候别锁屏。")
+            }
+
+            if isLipping || !lipStatus.isEmpty {
+                Text(lipStatus)
+                    .font(.caption)
+                    .foregroundColor(isLipping ? .secondary : .accentColor)
+                    .textSelection(.enabled)
+            }
+            if !lipNote.isEmpty {
+                Text(lipNote).font(.caption).foregroundColor(.orange)
+            }
+
+            if let out = lipOutURL {
+                HStack(spacing: 12) {
+                    Button {
+                        VoiceJournal.line("点「导出改嘴成片」 \(out.lastPathComponent)")
+                        showLipShare = true
+                    } label: {
+                        Label("导出成片", systemImage: "square.and.arrow.up")
+                    }
+                    .buttonStyle(.borderedProminent)
+                    Text("用「导出」存进相册或「文件」")
+                        .font(.caption2)
+                        .foregroundColor(.secondary)
+                }
+                .sheet(isPresented: $showLipShare) {
+                    ShareSheet(items: [out],
+                               onDismiss: { showLipShare = false },
+                               onPresent: {
+                        VoiceJournal.line("改嘴导出面板已弹起（可「存储到“文件”」／存到相册）")
+                    })
+                }
+                Text(out.path)
+                    .font(.caption2)
+                    .foregroundColor(.secondary)
+                    .textSelection(.enabled)
+            }
+        }
+    }
+
+    private func startLip() {
+        guard let video = videoURL, let audio = lipAudioURL, let modelURL = lipModel.modelURL else { return }
+        isLipping = true
+        lipStatus = "准备中…"
+        lipNote = ""
+        lipOutURL = nil
+        VoiceJournal.line("点「开始改嘴」源=\(video.lastPathComponent) 驱动=\(audio.lastPathComponent) 模型=\(modelURL.lastPathComponent)")
+        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
+        let output = docs.appendingPathComponent("video_lip_\(Int(Date().timeIntervalSince1970)).mp4")
+        let t0 = Date()
+
+        Task.detached(priority: .userInitiated) {
+            do {
+                let r = try LipSync.run(video: video, drivingAudio: audio, modelURL: modelURL,
+                                        output: output, onStage: { txt in
+                    DispatchQueue.main.async { lipStatus = txt }
+                })
+                let wall = Date().timeIntervalSince(t0)
+                await MainActor.run {
+                    lipOutURL = r.outURL
+                    isLipping = false
+                    history = FileHistory.scan()
+                    lipNote = String(format: "改完：源视频 %.2f s → 成片画面 %.2f s／容器 %.2f s（差 %+.2f s）｜%d 帧（改嘴 %d／漏检 %d）｜驱动 %.2f s → 合轨音轨 %.2f s｜%@｜%.1f MB｜墙钟 %.0f s",
+                                     r.sourceVideoSecs, r.outVideoSecs, r.outContainerSecs,
+                                     r.outVideoSecs - r.sourceVideoSecs,
+                                     r.frames, r.edited, r.faceMisses,
+                                     r.drivingSecs, r.fittedAudioSecs,
+                                     r.muxCfg, Double(r.bytes) / 1_048_576, wall)
+                    lipStatus = "改嘴完成（\(r.muxCfg)）"
+                    VoiceJournal.line("改嘴界面收尾：\(lipNote)")
+                }
+            } catch {
+                await MainActor.run {
+                    isLipping = false
+                    lipStatus = "失败：\(error.localizedDescription)"
+                    lipNote = "没改成，原因在上面那一行。中间文件会自动清掉。"
+                    history = FileHistory.scan()
+                    VoiceJournal.line("改嘴失败：\(error.localizedDescription)")
                 }
             }
         }

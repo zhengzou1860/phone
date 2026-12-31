@@ -56,3 +56,9 @@ CI 闸门 ③ 报 rel_max 0.0362545（限 0.02）。判这一下是补丁还是 
 ⇒ 是夹具过期，不是逻辑差。本批只有 chain_mel / chain_expect 两个文件变了，其余 7 个逐字节
 未变（①②和前端用的图没动），也顺此证明补丁确实只碰 ③。新地板（只抖前端）：
 max_abs 0.2417 / cos 0.998373 / rms 0.2111。
+
+—— 第三批：Wav2Lip 声音前端（离线改嘴）——
+wav2lip_mel_expect.f32  (81, 80)  对 synth16k_scaled.f32 / 32768 的期望 mel：
+      预加重 0.97 → reflect 补 400 → 800 点周期 Hann / hop 200 →
+      Slaney mel（80 个，55~7600 Hz）→ 20*log10(max(1e-5, mel)) - 20 → ±4 归一。
+      按官方 Wav2Lip audio.py / hparams.py 常量生成，不含用户素材；进 .app 供自检。
