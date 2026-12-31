@@ -23,6 +23,8 @@ enum PickSlot: String, Identifiable {
 }
 
 struct ContentView: View {
+    private enum InputField: Hashable { case sampleName, rename, novel, logEndpoint }
+    @FocusState private var focusedInput: InputField?
     @StateObject private var models = ModelManager()
     @StateObject private var lipModel = LipModelManager()
     @StateObject private var srcRec = AudioEngine()
@@ -218,9 +220,9 @@ struct ContentView: View {
 
     /// 收键盘。`TextEditor` 是多行的，回车只会换行、不会收；ScrollView 里点空白也不收
     /// （SwiftUI 没有「点外面收键盘」这一说）⇒ 必须自己给一条出路，否则输入栏一直挂在屏幕上。
-    /// 走 UIResponder 链而不是 @FocusState：这一页有四个输入框分散在各自的格子里，
-    /// 挨个绑焦点等于把「谁在用键盘」这件事再记一遍，记漏一个就又是一个收不掉的。
+    /// 焦点位和 UIResponder 双管：焦点位保证 SwiftUI 这一侧认账，responder 链兜住原生输入视图。
     private func hideKeyboard() {
+        focusedInput = nil
         UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder),
                                         to: nil, from: nil, for: nil)
     }
@@ -261,12 +263,11 @@ struct ContentView: View {
             .padding()
         }
         // 往下拖也能收键盘（⑥ 那一页同一个做法）。光靠它不够：拖不动的时候还得有「完成」。
-        .scrollDismissesKeyboard(.interactively)
+        .scrollDismissesKeyboard(.immediately)
     }
 
-    /// 「视频」标签：⑤ 视频换声和新的「改台词重配」都在这儿。
-    /// 样本清单和那三个旋钮（音高／去男声／男声线）在这里再铺一遍 —— 换声和配音用的就是这两格里的选择，
-    /// 让人在两个标签之间来回跳着找「我刚才那条线拖到哪儿了」是找不自在的。
+    /// 「视频」标签：只剩「改嘴」和「配音」。
+    /// 样本清单和那三个旋钮（音高／去男声／男声线）在这里再铺一遍 —— 配音用的就是这两格里的选择，
     /// 它们是同一份 `@State`（`semitones`／`dropMale`／`maleHz`／`pickedID`），所以两边永远是一个数。
     @ViewBuilder
     private var videoTab: some View {
@@ -278,11 +279,9 @@ struct ContentView: View {
                     if !pickNote.isEmpty {
                         Text(pickNote).font(.caption).foregroundColor(.secondary)
                     }
-                    videoSection
                     voiceOverSection
-                    dubSection
                 } else {
-                    Text("模型还没下好：换声和配音都要用它。去「声音」标签第一格点「下载模型」（581 MB）。")
+                    Text("模型还没下好：配音要用它。去「声音」标签第一格点「下载模型」（581 MB）。")
                         .font(.body)
                         .foregroundColor(.secondary)
                     if !pickNote.isEmpty {
@@ -293,7 +292,7 @@ struct ContentView: View {
             }
             .padding()
         }
-        .scrollDismissesKeyboard(.interactively)
+        .scrollDismissesKeyboard(.immediately)
     }
 
     /// 一个呈现七种内容：`.chat` 是 ⑥ 那一整页、`.voice` 是自己铺的嗓音清单、`.history` 是自己铺的历史文件清单、
@@ -364,6 +363,9 @@ struct ContentView: View {
             HStack(spacing: 12) {
                 TextField("样本名字（留空＝按时间）", text: $sampleName)
                     .textFieldStyle(.roundedBorder)
+                    .focused($focusedInput, equals: .sampleName)
+                    .submitLabel(.done)
+                    .onSubmit { hideKeyboard() }
                 Button(isMakingSample ? "生成中…" : "生成样本") { makeSampleFromRef() }
                     .buttonStyle(.bordered)
                     .disabled(refURL == nil || isMakingSample || isConverting || chainGate.chat
@@ -423,7 +425,11 @@ struct ContentView: View {
                     }
                     if renamingID == s.id {
                         HStack(spacing: 10) {
-                            TextField("新名字", text: $renameDraft).textFieldStyle(.roundedBorder)
+                            TextField("新名字", text: $renameDraft)
+                                .textFieldStyle(.roundedBorder)
+                                .focused($focusedInput, equals: .rename)
+                                .submitLabel(.done)
+                                .onSubmit { hideKeyboard() }
                             Button("保存") { commitRename(s) }.buttonStyle(.borderedProminent)
                             Button("取消") { renamingID = nil }.buttonStyle(.bordered)
                         }
@@ -464,7 +470,7 @@ struct ContentView: View {
             .disabled(isConverting || isVideoing)
             HelpFold("去男声说明") {
                 Text("一个人说就不用开。逐块量基频，块内有声帧的 F0 中位数低于下面这条线判男声、就地清零（时间轴不动，⑤ 的口型不偏），和换成谁的音色无关。宁可漏男声不误删女声：低沉女声可能被删、压着嗓子的男声可能漏网。")
-                Text("先在「视频」标签选一段视频（没选就用「声音」标签 ① 那段音频），点「试听去男声」：只把原声里被判成男声的那几段抹掉，链子一步都不走 ⇒ 第一次解音轨要几秒，之后每拖一次线再点只需 1 秒以内，当场就响。听明白哪一条线刚好把男的摘干净、又没啃到女的，就点「开始换声」（视频标签）或「开始转换」（声音标签），两条用的都是屏幕上这一个数。只取前 300 秒（判定只看局部，和整条跑出来一模一样）。")
+                Text("先在「视频」标签选一段视频（没选就用「声音」标签 ① 那段音频），点「试听去男声」：只把原声里被判成男声的那几段抹掉，链子一步都不走 ⇒ 第一次解音轨要几秒，之后每拖一次线再点只需 1 秒以内，当场就响。听明白哪一条线刚好把男的摘干净、又没啃到女的，就点「开始转换」（声音标签），用的也是屏幕上这一个数。只取前 300 秒（判定只看局部，和整条跑出来一模一样）。")
             }
 
             // 男声线从 0.1/48 起能在手机上拖了：这条线画在哪儿本来就看素材，在电脑前猜不出来。
@@ -1501,11 +1507,21 @@ struct ContentView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.accentColor.opacity(0.5)))
         } else {
+            if focusedInput == .novel {
+                HStack {
+                    Spacer()
+                    Button("收起键盘") { hideKeyboard() }
+                        .font(.caption)
+                        .buttonStyle(.bordered)
+                }
+            }
             TextEditor(text: $novelText)
                 .font(.body)
                 .frame(height: 170)
                 .padding(6)
                 .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.gray.opacity(0.35)))
+                .focused($focusedInput, equals: .novel)
+                .scrollDismissesKeyboard(.immediately)
                 .disabled(isReading)
         }
     }
@@ -1857,7 +1873,7 @@ struct ContentView: View {
                         .font(.caption)
                         .foregroundColor(.secondary)
                 } else {
-                    Text("驱动音频：" + a.lastPathComponent + "（比源视频长就截掉，短就末尾补静音；视频长度不动）")
+                    Text("驱动音频：" + a.lastPathComponent)
                         .font(.caption)
                         .foregroundColor(.secondary)
                 }
@@ -1960,6 +1976,12 @@ struct ContentView: View {
             Text("配音（画面静音播放，你对着画面念；念完换成选中样本的音色）").font(.headline)
 
             HStack(spacing: 12) {
+                Button("选视频") {
+                    VoiceJournal.line("点「选视频」槽=video（配音）")
+                    pickSlot = .video
+                }
+                .buttonStyle(.bordered)
+                .disabled(busyAnywhere)
                 // 配音中这一个键自己就是「停止」：点它结束这一条（留着给「转换」用）；
                 // 停完再点「配音」是从头重配一条新的，不是接着上一条念。
                 Button(voRec.isRecording ? "停止" : "配音") {
@@ -1977,7 +1999,10 @@ struct ContentView: View {
                 Spacer()
             }
 
-            if videoURL != nil {
+            if let u = videoURL {
+                Text("当前视频：" + u.lastPathComponent + "／" + (videoProbe?.line ?? "体检数没读到（重选一次）"))
+                    .font(.caption)
+                    .foregroundColor(.secondary)
                 MutedVideoView(player: voPlayer.player)
                     .frame(height: 220)
                     .frame(maxWidth: .infinity)
@@ -1999,7 +2024,7 @@ struct ContentView: View {
                 .font(.caption)
                 .foregroundColor(.secondary)
             } else {
-                Text("先在上面「选视频」挑一段；点「配音」画面才铺在这儿（不出声）。")
+                Text("先点「选视频」挑一段；点「配音」画面才铺在这儿（不出声）。")
                     .font(.caption)
                     .foregroundColor(.secondary)
             }
@@ -2077,7 +2102,7 @@ struct ContentView: View {
         hideKeyboard()
         guard !voArming, !voRec.isRecording else { return }
         guard let input = videoURL else {
-            voNote = "先在上面「选视频」挑一段"
+            voNote = "先点「选视频」挑一段"
             return
         }
         player.stop()                       // 试听那条先把音频会话让出来
@@ -2495,7 +2520,9 @@ struct ContentView: View {
                     .textFieldStyle(.roundedBorder)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled(true)
-                    .onSubmit { saveLogEndpoint() }
+                    .focused($focusedInput, equals: .logEndpoint)
+                    .submitLabel(.done)
+                    .onSubmit { saveLogEndpoint(); hideKeyboard() }
                 Button("存") { saveLogEndpoint() }
                     .font(.caption)
                     .buttonStyle(.bordered)

@@ -4,6 +4,7 @@ import SwiftUI
 struct HelpFold<Content: View>: View {
     private let title: String
     private let content: Content
+    @State private var open = false
 
     init(_ title: String = "说明", @ViewBuilder content: () -> Content) {
         self.title = title
@@ -11,7 +12,7 @@ struct HelpFold<Content: View>: View {
     }
 
     var body: some View {
-        DisclosureGroup {
+        DisclosureGroup(isExpanded: $open) {
             VStack(alignment: .leading, spacing: 6) {
                 content
             }
