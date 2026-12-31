@@ -483,12 +483,9 @@ private final class LipFrameWriter {
         guard let srcPB = CMSampleBufferGetImageBuffer(sb) else {
             throw ChainError.input("源视频第 \(frames + 1) 帧没有像素缓冲")
         }
-        let pb: CVPixelBuffer
-        if rotation == .none {
-            pb = srcPB
-        } else {
-            pb = try rotate(srcPB)
-        }
+        // 统一拷进自己建的 IOSurface 缓冲：有些机型的 VideoToolbox 编码器拒收裸
+        // CVPixelBufferCreate 出来的画面（第 1 帧 append 就报 The operation could not be completed）。
+        let pb = try rotate(srcPB)
         guard CVPixelBufferGetWidth(pb) == renderW, CVPixelBufferGetHeight(pb) == renderH else {
             throw ChainError.input("画面尺寸变了：第 \(frames + 1) 帧是 \(CVPixelBufferGetWidth(pb))×\(CVPixelBufferGetHeight(pb))，期望 \(renderW)×\(renderH)")
         }
@@ -697,7 +694,9 @@ private final class LipFrameWriter {
             throw ChainError.input("建画面 sample buffer 失败 rc=\(rc2)")
         }
         guard input.append(sb) else {
-            throw ChainError.input("画面编码器拒收第 \(frames + 1) 帧：\(writer.error?.localizedDescription ?? "-")")
+            let ns = writer.error as NSError?
+            let detail = ns.map { "\($0.domain)#\($0.code)｜\($0.localizedDescription)" } ?? "-"
+            throw ChainError.input("画面编码器拒收第 \(frames + 1) 帧：\(detail)（\(renderW)×\(renderH) BGRA）")
         }
     }
 
@@ -710,10 +709,16 @@ private final class LipFrameWriter {
         let dw = rotation.swapsAxes ? sh : sw
         let dh = rotation.swapsAxes ? sw : sh
         var dst: CVPixelBuffer?
+        let attrs: [String: Any] = [
+            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+            kCVPixelBufferWidthKey as String: dw,
+            kCVPixelBufferHeightKey as String: dh,
+            kCVPixelBufferIOSurfacePropertiesKey as String: [:] as [String: Any],
+        ]
         let rc = CVPixelBufferCreate(kCFAllocatorDefault, dw, dh,
-                                     kCVPixelFormatType_32BGRA, nil, &dst)
+                                     kCVPixelFormatType_32BGRA, attrs as CFDictionary, &dst)
         guard rc == 0, let out = dst else {
-            throw ChainError.input("建旋转后画面失败 rc=\(rc)")
+            throw ChainError.input("建画面缓冲失败 rc=\(rc)")
         }
         CVPixelBufferLockBaseAddress(src, .readOnly)
         CVPixelBufferLockBaseAddress(out, [])
