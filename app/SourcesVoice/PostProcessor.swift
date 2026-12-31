@@ -6,8 +6,8 @@ import Foundation
 /// 官方 infer 脚本能调的全部参数只有 --steps / --chunk-size / --seed，**没有语速也没有音调**。
 /// 所以音调只能加在 ④ 声码之后的波形上，性质是"事后移调"，别当成模型能力。
 ///
-/// 语速本来同一条路上做了一半，用户判"播放器都有"，界面和入口都撤了；
-/// timeStretch 留着，因为 pitchShift 就是「先重采样升调、再 WSOLA 拉回原时长」，它现在是内部步骤。
+/// 语速也在同一条链外：timeStretch 做只改时长的 WSOLA 拉伸（音高不动）；
+/// pitchShift 本身就是「先重采样升调、再 WSOLA 拉回原时长」，两者共用同一套拉伸。
 ///
 /// 为什么自己写 WSOLA 而不用 AVAudioUnitTimePitch：那个单元的离线渲染要 renderOffline
 /// 配 offline tap，这条接口形态在 CI 的 macOS 对拍里验不到（对拍只编得进纯 Foundation 的算法文件），

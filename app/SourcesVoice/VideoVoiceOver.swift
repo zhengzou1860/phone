@@ -176,6 +176,78 @@ final class MutedVideoPlayer: ObservableObject {
     func holds(_ url: URL) -> Bool { loadedPath == url.path }
 }
 
+/// 改嘴成片的预览泵：带声音、不自动起播，界面只给「播放」「停止」两颗按钮。
+@MainActor
+final class LipPreviewPlayer: ObservableObject {
+    @Published var isPlaying = false
+    let player = AVPlayer()
+
+    private var loadedPath = ""
+    private var keysReady = false
+    private var seekDone = false
+    private var endObserver: NSObjectProtocol?
+
+    init() {
+        player.actionAtItemEnd = .pause
+        endObserver = NotificationCenter.default.addObserver(
+            forName: .AVPlayerItemDidPlayToEndTime, object: nil, queue: .main) { [weak self] note in
+            Task { @MainActor in
+                guard let self = self, (note.object as? AVPlayerItem) === self.player.currentItem else { return }
+                self.isPlaying = false
+            }
+        }
+    }
+
+    func unload() {
+        player.pause()
+        player.replaceCurrentItem(with: nil)
+        isPlaying = false
+        loadedPath = ""
+    }
+
+    /// 换片：先等 asset 的 tracks/duration 齐了再挂 item，不自动起播。
+    func load(_ url: URL) async {
+        if loadedPath == url.path, player.currentItem != nil { return }
+        unload()
+        loadedPath = url.path
+        let asset = AVURLAsset(url: url)
+        keysReady = false
+        asset.loadValuesAsynchronously(forKeys: ["tracks", "duration"]) { [weak self] in
+            Task { @MainActor in self?.keysReady = true }
+        }
+        for _ in 0..<150 {
+            if keysReady { break }
+            try? await Task.sleep(nanoseconds: 20_000_000)
+        }
+        guard loadedPath == url.path else { return }
+        player.replaceCurrentItem(with: AVPlayerItem(asset: asset))
+        VoiceJournal.line("改嘴预览已载入 \(url.lastPathComponent)（keys \(keysReady ? "齐了" : "等了 3 s 没齐")）")
+    }
+
+    func playFromStart() async {
+        guard player.currentItem != nil else { return }
+        seekDone = false
+        player.seek(to: .zero, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
+            Task { @MainActor in self?.seekDone = true }
+        }
+        for _ in 0..<100 {
+            if seekDone { break }
+            try? await Task.sleep(nanoseconds: 20_000_000)
+        }
+        player.play()
+        isPlaying = true
+    }
+
+    func stop() {
+        player.pause()
+        isPlaying = false
+        seekDone = false
+        player.seek(to: .zero, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
+            Task { @MainActor in self?.seekDone = true }
+        }
+    }
+}
+
 /// 把 `AVPlayerLayer` 铺进 SwiftUI。黑底、等比缩放，画面不改一个像素。
 struct MutedVideoView: UIViewRepresentable {
     let player: AVPlayer

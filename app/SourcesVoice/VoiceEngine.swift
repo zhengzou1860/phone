@@ -92,7 +92,8 @@ final class VoiceEngine {
     /// 末尾那一次全局拉伸也就基本不再触发（skew 掉到 0.05% 以下会自己跳过）。
     static func runSegments(driver: ChainDriver, parts: ChainDriver.SampleParts,
                             source: [Float], writer: AudioProcessor.WAVWriter,
-                            pitchCents: Double, blank: [(start: Int, end: Int)] = [],
+                            pitchCents: Double, rate: Double = 1.0,
+                            blank: [(start: Int, end: Int)] = [],
                             onStage: (String) -> Void) throws -> (passes: Int, samples: Int) {
         let totalSec = Double(source.count) / AudioProcessor.sampleRate
         let passSamples = Int(convPassSeconds * AudioProcessor.sampleRate)
@@ -101,6 +102,9 @@ final class VoiceEngine {
                                  convPassSeconds))
         if abs(pitchCents) > 1e-6 {
             VoiceJournal.line(String(format: "后处理 音高 %+.0f 音分：每片各自移", pitchCents))
+        }
+        if abs(rate - 1.0) > 1e-6 {
+            VoiceJournal.line(String(format: "后处理 语速 %.2f×（只改时长、音高不动）", rate))
         }
         var start = 0
         var passes = 0
@@ -147,6 +151,14 @@ final class VoiceEngine {
                         i += 1
                     }
                 }
+            }
+            if abs(rate - 1.0) > 1e-6 {
+                let beforeN = shaped.count
+                shaped = PostProcessor.timeStretch(shaped, rate: rate)
+                VoiceJournal.line(String(format: "第 %d 片语速 %.2f×：%.2f s → %.2f s",
+                                         passes, rate,
+                                         Double(beforeN) / AudioProcessor.sampleRate,
+                                         Double(shaped.count) / AudioProcessor.sampleRate))
             }
             try writer.append(shaped)
             // 「后面吐字不清」这种指控要能分账：同一片的源和输出各量一遍逐格清晰度。
@@ -232,10 +244,12 @@ final class VoiceEngine {
     /// inputWav: 用户要转换的那段
     /// sample / refWav: 目标音色，二选一（sample 优先）
     /// outputWav: 落盘路径
-    /// pitchCents: 链外移调（±1200 音分），加在 ④ 声码之后的波形上；语速不做，播放器都有
+    /// pitchCents: 链外移调（±1200 音分），加在 ④ 声码之后的波形上
+    /// rate: 语速倍率（>1 更快、<1 更慢），链外 WSOLA 拉伸，只改时长、音高不动
     /// dropMale: 进链前先把基频低于男声线那些块清零，并把输出侧同一段钉成静音（见 `PitchGate`）
     func convert(inputWav: URL, sample: SampleStore.Sample?, refWav: URL?,
-                 outputWav: URL, pitchCents: Double = 0.0, dropMale: Bool = false,
+                 outputWav: URL, pitchCents: Double = 0.0, rate: Double = 1.0,
+                 dropMale: Bool = false,
                  onStage: @escaping (String) -> Void = { VoiceJournal.line($0) }) async throws {
         let dir = modelDir
         try await Task.detached(priority: .userInitiated) {
@@ -279,7 +293,7 @@ final class VoiceEngine {
             let writer = try AudioProcessor.WAVWriter(url: outputWav)
             let (passes, outSamples) = try VoiceEngine.runSegments(
                 driver: driver, parts: parts, source: source, writer: writer,
-                pitchCents: pitchCents, blank: blank, onStage: onStage)
+                pitchCents: pitchCents, rate: rate, blank: blank, onStage: onStage)
             try writer.finish()
             VoiceJournal.line(String(format: "转换完成：%d 片 → 输出 %.2f s／墙钟 %.1f s（其中去男声 %.1f s）／%@（单片峰值最高 %.3f）",
                                      passes, Double(outSamples) / AudioProcessor.sampleRate,
@@ -663,7 +677,7 @@ final class VoiceEngine {
     /// 整趟只开一次图、一份样本条件、一个 TTS 会话：按行重开 = 每行重栽 343 MB 的图。
     /// 画面仍是透传，一个像素不动。
     func dubVideo(inputVideo: URL, lines: [DubLine], sample: SampleStore.Sample?, refWav: URL?,
-                  outputVideo: URL, pitchCents: Double, voiceID: String?,
+                  outputVideo: URL, pitchCents: Double, rate: Double = 1.0, voiceID: String?,
                   onStage: @escaping (String) -> Void = { VoiceJournal.line($0) }) async throws -> DubResult {
         let info = VideoClip.probe(inputVideo)
         let usable = lines.filter { !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
@@ -692,8 +706,8 @@ final class VoiceEngine {
             }
             let voice = SystemTTS.pickVoice(identifier: voiceID)
             let how = voice.map { "语音 \($0.identifier)（\($0.language)）" } ?? "系统默认语音"
-            VoiceJournal.line(String(format: "重配预算：%d 字 ≈ %.1f s 音频／%@／画面到 %.2f s／%d 行",
-                                     chars, est, how, picEnd, usable.count))
+            VoiceJournal.line(String(format: "重配预算：%d 字 ≈ %.1f s 音频／语速 %.2f×／%@／画面到 %.2f s／%d 行",
+                                     chars, est, rate, how, picEnd, usable.count))
             onStage("TTS 探针：\(how)")
 
             let driver = try ChainDriver(modelDir: dir)
@@ -713,7 +727,7 @@ final class VoiceEngine {
                 throw ChainError.input("既没在清单里选样本，也没有参考音频")
             }
 
-            let pump = TTSPump(voice: voice)
+            let pump = TTSPump(voice: voice, speed: rate)
             let outWriter = try AudioProcessor.WAVWriter(url: chainWav)
             let rawWriter = try AudioProcessor.WAVWriter(url: rawWav)
             var reports: [DubLineReport] = []
@@ -999,13 +1013,14 @@ final class VoiceEngine {
     /// rawTTSWav: 系统原声也存一份，好和转换后的对着听。
     func readNovel(text: String, sample: SampleStore.Sample?, refWav: URL?,
                    outputWav: URL, rawTTSWav: URL, pitchCents: Double = 0.0,
+                   rate: Double = 1.0,
                    voiceID: String? = nil,
                    onStage: @escaping (String) -> Void = { VoiceJournal.line($0) }) async throws -> NovelResult {
         let dir = modelDir
         return try await Task.detached(priority: .userInitiated) {
             let sents = SystemTTS.sentences(from: text)
             guard !sents.isEmpty else { throw ChainError.input("文本切完是空的（全是空白？）") }
-            let est = Double(text.count) / 4.1          // PC 实测：系统 TTS 念中文 ≈4.1 字/秒
+            let est = Double(text.count) / 4.1 / max(0.1, rate)  // PC 实测：系统 TTS 念中文 ≈4.1 字/秒
             let cap = VoiceEngine.novelSecondsCap(dir: outputWav.deletingLastPathComponent())
             guard est <= cap else {
                 throw ChainError.input(String(format: "%d 字 ≈ %.0f 分钟音频，这台机剩下的盘只够 %.0f 分钟"
@@ -1019,7 +1034,9 @@ final class VoiceEngine {
                                      estWall / 60, cap / 60))
             let voice = SystemTTS.pickVoice(identifier: voiceID)
             let how = voice.map { "语音 \($0.identifier)（\($0.language)）" } ?? "系统默认语音"
-            VoiceJournal.line("读小说开跑：\(text.count) 字 → \(sents.count) 句／\(how)／装了的中文 voice \(SystemTTS.chineseVoices().count) 个／会话 \(SystemTTS.sessionLine())")
+            VoiceJournal.line(String(format: "读小说开跑：%d 字 → %d 句／语速 %.2f×／%@／装了的中文 voice %d 个／会话 %@",
+                                     text.count, sents.count, rate, how,
+                                     SystemTTS.chineseVoices().count, SystemTTS.sessionLine()))
             onStage("TTS 探针：\(how)")
 
             let driver = try ChainDriver(modelDir: dir)
@@ -1039,7 +1056,7 @@ final class VoiceEngine {
                 throw ChainError.input("既没在清单里选样本，也没有参考音频")
             }
 
-            let pump = TTSPump(voice: voice)
+            let pump = TTSPump(voice: voice, speed: rate)
             let rawWriter = try AudioProcessor.WAVWriter(url: rawTTSWav)
             let outWriter = try AudioProcessor.WAVWriter(url: outputWav)
             var pending: [Float] = []

@@ -239,6 +239,8 @@ final class TTSPump: NSObject, AVSpeechSynthesizerDelegate {
 
     private let synth = AVSpeechSynthesizer()
     private let voice: AVSpeechSynthesisVoice?
+    /// 系统 TTS 的语速档位（默认 0.5 = AVSpeechUtteranceDefaultSpeechRate），按用户倍率缩放后夹在允许区间内。
+    private let speechRate: Float
     private let lock = NSLock()
     private var converter: AVAudioConverter?
     private var convInKey = ""
@@ -257,9 +259,12 @@ final class TTSPump: NSObject, AVSpeechSynthesizerDelegate {
     private var spFinish = 0
     private var spCancel = 0
 
-    init(voice: AVSpeechSynthesisVoice?) {
+    init(voice: AVSpeechSynthesisVoice?, speed: Double = 1.0) {
         // 语音挂在 utterance 上就行：AVSpeechSynthesizer 自己没有 voice 这个属性（CI 编译器报的）。
         self.voice = voice
+        let scaled = Double(AVSpeechUtteranceDefaultSpeechRate) * speed
+        self.speechRate = Float(min(max(scaled, Double(AVSpeechUtteranceMinimumSpeechRate)),
+                                    Double(AVSpeechUtteranceMaximumSpeechRate)))
         super.init()
         synth.delegate = self
     }
@@ -272,6 +277,7 @@ final class TTSPump: NSObject, AVSpeechSynthesizerDelegate {
         bump { self.current = c }
         let utt = AVSpeechUtterance(string: sentence)
         utt.voice = voice
+        utt.rate = speechRate
         synth.write(utt) { [weak self] buf in
             guard let self = self else { return }
             self.lock.lock()
@@ -397,6 +403,7 @@ final class TTSPump: NSObject, AVSpeechSynthesizerDelegate {
         }
         let utt = AVSpeechUtterance(string: sentence)
         utt.voice = voice
+        utt.rate = speechRate
         // 必须静音：这条探针 0.1/20 是全音量跑的，他在手机上听到的
         // 「只播了最后一句、还是系统原音」就是它，而不是任何转换结果。
         utt.volume = 0

@@ -35,6 +35,7 @@ struct ContentView: View {
     /// 那两支录的是素材，这一支录的是他对着画面念的那一条。
     @StateObject private var voRec = AudioEngine()
     @StateObject private var voPlayer = MutedVideoPlayer()
+    @StateObject private var lipPreview = LipPreviewPlayer()
     @StateObject private var player = PlayController()
     /// 与 ⑥ 共用的链子互斥位：主页面这四条在跑时写 `main`，⑥ 念语音时写 `chat`。
     @StateObject private var chainGate = ChainGate()
@@ -65,8 +66,9 @@ struct ContentView: View {
     @State private var renamingID: String?
     @State private var renameDraft = ""
 
-    // 链外旋钮：只要音高（语速不做——播放软件都有）
+    // 链外旋钮：音高 / 语速（全声音链生效；改嘴时驱动仍会裁/补到视频同长）
     @State private var semitones: Double = 0
+    @State private var speed: Double = 1.0
     /// 「去掉男声」开关：进链前把块内中位基频低于男声线的那些块清零。存 UserDefaults，
     /// 因为这是整段素材的性质（这条片子有男有女），重开 app 不该再翻一遍页面。
     @State private var dropMale = (UserDefaults.standard.object(forKey: "gateDropMale") as? Bool) ?? false
@@ -433,7 +435,7 @@ struct ContentView: View {
         }
     }
 
-    // MARK: - 链外旋钮：音高
+    // MARK: - 链外旋钮：音高 / 语速
 
     @ViewBuilder
     private var paramSection: some View {
@@ -447,7 +449,19 @@ struct ContentView: View {
             Button("归零") { semitones = 0 }
                 .buttonStyle(.bordered)
             HelpFold("音高说明") {
-                Text("加在④声码之后的波形上（链外移调，官方模型自己没这个参数）：只动音高不动时长。男声转女声一般抬 +2 ~ +5。语速不做——播放器都有。")
+                Text("加在④声码之后的波形上（链外移调，官方模型自己没这个参数）：只动音高不动时长。男声转女声一般抬 +2 ~ +5。")
+            }
+
+            Text("语速").font(.headline)
+            HStack {
+                Text(String(format: "%.2f×", speed))
+                    .frame(width: 80, alignment: .leading)
+                Slider(value: $speed, in: 0.5...2.0, step: 0.05)
+            }
+            Button("原速") { speed = 1.0 }
+                .buttonStyle(.bordered)
+            HelpFold("语速说明") {
+                Text(">1 更快、<1 更慢。音频换声在链外用 WSOLA 拉伸，只改时长、音高不动；文字朗读改系统 TTS 语速。改嘴时驱动仍会按源视频长度裁掉或补静音，不会改变成片时长。")
             }
 
             Divider()
@@ -693,8 +707,8 @@ struct ContentView: View {
         dubLines = ""
         dubStatus = "念稿…"
         dubOutURL = nil
-        VoiceJournal.line(String(format: "点「按新词配音并回写」片源=%@ 音色=%@ 稿子 %d 字／%d 行（%d 行没原起点，接在上一行后面）／音高 %+.0f 半音",
-                                 input.lastPathComponent, using, text.count, dub.count, noAnchor, semitones))
+        VoiceJournal.line(String(format: "点「按新词配音并回写」片源=%@ 音色=%@ 稿子 %d 字／%d 行（%d 行没原起点，接在上一行后面）／音高 %+.0f 半音／语速 %.2f×",
+                                 input.lastPathComponent, using, text.count, dub.count, noAnchor, semitones, speed))
         if engine == nil { engine = VoiceEngine(modelDir: modelDir) }
         let eng = engine!
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
@@ -710,6 +724,7 @@ struct ContentView: View {
                                                refWav: picked != nil ? nil : refURL,
                                                outputVideo: output,
                                                pitchCents: semitones * 100.0,
+                                               rate: speed,
                                                voiceID: voiceID.isEmpty ? nil : voiceID,
                                                onStage: { txt in
                     DispatchQueue.main.async { dubStatus = txt }
@@ -1575,11 +1590,11 @@ struct ContentView: View {
         readNote = ""
         novelOutURL = nil
         rawTTSURL = nil
-        VoiceJournal.line(String(format: "点「读给我听」%d 字（%@）音色=%@ 音高 %+.0f 半音 嗓音=%@",
+        VoiceJournal.line(String(format: "点「读给我听」%d 字（%@）音色=%@ 音高 %+.0f 半音 语速 %.2f× 嗓音=%@",
                                  text.count,
                                  fromFile ? "文件 \(novelFileURL!.lastPathComponent)/\(novelFileEnc)" : "手打",
                                  picked != nil ? "样本「\(picked!.info.name)」" : "现场参考",
-                                 semitones,
+                                 semitones, speed,
                                  voiceID.isEmpty ? "默认" : voiceID))
         if engine == nil { engine = VoiceEngine(modelDir: modelDir) }
         let eng = engine!
@@ -1597,6 +1612,7 @@ struct ContentView: View {
                                                outputWav: output,
                                                rawTTSWav: raw,
                                                pitchCents: semitones * 100.0,
+                                               rate: speed,
                                                voiceID: voiceID.isEmpty ? nil : voiceID,
                                                onStage: { txt in
                     DispatchQueue.main.async { readStatus = txt }
@@ -2040,6 +2056,33 @@ struct ContentView: View {
             }
 
             if let out = lipOutURL {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("成片预览").font(.subheadline).fontWeight(.semibold)
+                    MutedVideoView(player: lipPreview.player)
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 220)
+                        .background(Color.black)
+                        .clipShape(RoundedRectangle(cornerRadius: 8))
+                    HStack(spacing: 12) {
+                        Button {
+                            VoiceJournal.line("改嘴预览：播放")
+                            Task { await lipPreview.playFromStart() }
+                        } label: {
+                            Label(lipPreview.isPlaying ? "播放中" : "播放", systemImage: "play.fill")
+                        }
+                        .buttonStyle(.bordered)
+                        .disabled(lipPreview.isPlaying)
+                        Button {
+                            VoiceJournal.line("改嘴预览：停止")
+                            lipPreview.stop()
+                        } label: {
+                            Label("停止", systemImage: "stop.fill")
+                        }
+                        .buttonStyle(.bordered)
+                        .disabled(!lipPreview.isPlaying)
+                        Spacer()
+                    }
+                }
                 HStack(spacing: 12) {
                     Button {
                         VoiceJournal.line("点「导出改嘴成片」 \(out.lastPathComponent)")
@@ -2078,10 +2121,12 @@ struct ContentView: View {
         lipStatus = "准备中…"
         lipNote = ""
         lipOutURL = nil
+        lipPreview.unload()
+        let rate = speed
         let driverName = mode == .audio ? (audio?.lastPathComponent ?? "-") : "文字 \(text.count) 字"
-        VoiceJournal.line(String(format: "点「用样本声音驱动并改嘴」源=%@ 样本=「%@」驱动=%@（%@）音高 %+.0f 半音／去男声 %@",
+        VoiceJournal.line(String(format: "点「用样本声音驱动并改嘴」源=%@ 样本=「%@」驱动=%@（%@）音高 %+.0f 半音／语速 %.2f×／去男声 %@",
                                  video.lastPathComponent, sample.info.name, driverName, mode.rawValue,
-                                 semitones, dropMale ? "开" : "关"))
+                                 semitones, rate, dropMale ? "开" : "关"))
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
         let output = docs.appendingPathComponent("video_lip_\(Int(Date().timeIntervalSince1970)).mp4")
         let t0 = Date()
@@ -2102,6 +2147,7 @@ struct ContentView: View {
                     try await eng.convert(inputWav: src, sample: sample, refWav: nil,
                                           outputWav: out,
                                           pitchCents: semitones * 100.0,
+                                          rate: rate,
                                           dropMale: dropMale,
                                           onStage: { txt in
                         DispatchQueue.main.async { lipStatus = "换声：" + txt }
@@ -2115,6 +2161,7 @@ struct ContentView: View {
                     _ = try await eng.readNovel(text: text, sample: sample, refWav: nil,
                                                 outputWav: out, rawTTSWav: raw,
                                                 pitchCents: semitones * 100.0,
+                                                rate: rate,
                                                 voiceID: voiceID.isEmpty ? nil : voiceID,
                                                 onStage: { txt in
                         DispatchQueue.main.async { lipStatus = "合成：" + txt }
@@ -2131,6 +2178,7 @@ struct ContentView: View {
                     lipOutURL = r.outURL
                     isLipping = false
                     history = FileHistory.scan()
+                    Task { await lipPreview.load(r.outURL) }
                     lipNote = String(format: "改完：源视频 %.2f s → 成片画面 %.2f s／容器 %.2f s（差 %+.2f s）｜%d 帧（改嘴 %d／漏检 %d）｜驱动 %.2f s → 合轨音轨 %.2f s｜%@｜%.1f MB｜墙钟 %.0f s",
                                      r.sourceVideoSecs, r.outVideoSecs, r.outContainerSecs,
                                      r.outVideoSecs - r.sourceVideoSecs,
@@ -2506,13 +2554,16 @@ struct ContentView: View {
         let voice = voiceID.isEmpty ? nil : voiceID
         let t0 = Date()
         VoiceJournal.line("聊天念出来开跑：\(text.count) 字／音色=样本「\(sample.info.name)」"
-                          + "／音高 \(String(format: "%+.0f", semitones)) 半音／嗓音 \(voice ?? "默认")")
+                          + "／音高 \(String(format: "%+.0f", semitones)) 半音"
+                          + String(format: "／语速 %.2f×", speed)
+                          + "／嗓音 \(voice ?? "默认")")
         let r = try await eng.readNovel(text: text,
                                        sample: sample,
                                        refWav: nil,
                                        outputWav: output,
                                        rawTTSWav: raw,
                                        pitchCents: semitones * 100.0,
+                                       rate: speed,
                                        voiceID: voice,
                                        onStage: onStage)
         try? FileManager.default.removeItem(at: raw)
@@ -2624,8 +2675,8 @@ struct ContentView: View {
 
         isConverting = true
         convertStatus = "加载模型…"
-        VoiceJournal.line(String(format: "开始转换 源=%@ 音色=%@ 音高 %+.0f 半音／去掉男声=%@（线 %.0f Hz）",
-                                 inputURL.lastPathComponent, using, semitones,
+        VoiceJournal.line(String(format: "开始转换 源=%@ 音色=%@ 音高 %+.0f 半音／语速 %.2f×／去掉男声=%@（线 %.0f Hz）",
+                                 inputURL.lastPathComponent, using, semitones, speed,
                                  dropMale ? "开" : "关", PitchGate.maleHz))
         if engine == nil {
             engine = VoiceEngine(modelDir: modelDir)
@@ -2645,6 +2696,7 @@ struct ContentView: View {
                                       refWav: refForJob,
                                       outputWav: output,
                                       pitchCents: semitones * 100.0,
+                                      rate: speed,
                                       dropMale: dropMale,
                                       onStage: { text in
                     // 推理线程回调 → 跳回主线程改文案（ContentView 是 struct，
