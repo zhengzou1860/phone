@@ -20,7 +20,7 @@ struct MarkupTextEditor: UIViewRepresentable {
         tv.isEditable = isEditable
         tv.isScrollEnabled = true
         tv.alwaysBounceVertical = false
-        tv.keyboardDismissMode = .immediately
+        tv.keyboardDismissMode = .onDrag
         tv.textContainerInset = UIEdgeInsets(top: 8, left: 4, bottom: 8, right: 4)
         tv.textContainer.lineFragmentPadding = 0
         tv.autocorrectionType = .no
