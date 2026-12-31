@@ -486,7 +486,8 @@ final class VoiceEngine {
             let back = try VoiceEngine.writeBack(video: inputVideo, audioWav: chainWav,
                                                  padded: stretched, audioSecs: fitSecs,
                                                  picEnd: picEnd, outDir: outDir, base: base,
-                                                 outputVideo: outputVideo, onStage: onStage)
+                                                 outputVideo: outputVideo, tailPad: 0.0,
+                                                 onStage: onStage)
             let won = back.mux
             let landed = back.landed
             var temps = [chainWav]
@@ -538,11 +539,15 @@ final class VoiceEngine {
 
     static func writeBack(video: URL, audioWav: URL, padded: [Float]?, audioSecs: Double,
                           picEnd: Double, outDir: URL, base: String, outputVideo: URL,
+                          tailPad: Double = 0.6,
                           onStage: (String) -> Void) throws -> BackResult {
-        let padSecs = max(0.0, picEnd + 0.6 - audioSecs)
+        let targetEnd = picEnd + tailPad
+        let padSecs = max(0.0, targetEnd - audioSecs)
+        let cropSecs = max(0.0, audioSecs - targetEnd)
         var fedWav = audioWav
         var padWav: URL? = nil
-        if padded != nil || padSecs > 0.05 {
+        var fedSecs = audioSecs
+        if padded != nil || padSecs > 0.05 || cropSecs > 0.05 {
             let fitWav = outDir.appendingPathComponent(base + "_fit.wav")
             let w2 = try AudioProcessor.WAVWriter(url: fitWav)
             // 一片一片喂进去：峰值守卫是**每片**一次的，整条一次 append 等于又变回全局长峰压小整章
@@ -553,23 +558,35 @@ final class VoiceEngine {
             } else {
                 body = try AudioProcessor.loadWAV16K(audioWav)
             }
+            let targetFrames = Int((targetEnd * AudioProcessor.sampleRate).rounded())
+            let take = min(body.count, targetFrames)
             var p = 0
-            while p < body.count {
-                try w2.append(Array(body[p..<min(p + hop, body.count)]))
+            while p < take {
+                try w2.append(Array(body[p..<min(p + hop, take)]))
                 p += hop
             }
-            var left = Int(padSecs * AudioProcessor.sampleRate)
+            var left = max(0, targetFrames - take)
             while left > 0 {
                 let n = min(left, Int(AudioProcessor.sampleRate))
                 try w2.append([Float](repeating: 0, count: n))
                 left -= n
             }
             try w2.finish()
-            VoiceJournal.line(String(format: "结尾补静音 %.2f s：画面到 %.2f s／交给回写那条到 %.2f s ⇒ 落成 %@ %.2f s",
-                                     padSecs, picEnd, audioSecs, fitWav.lastPathComponent,
-                                     audioSecs + padSecs))
+            let bodySecs = Double(body.count) / AudioProcessor.sampleRate
+            let landedSecs = Double(targetFrames) / AudioProcessor.sampleRate
+            if cropSecs > 0.05 {
+                VoiceJournal.line(String(format: "结尾裁掉 %.2f s：画面到 %.2f s／原来那条到 %.2f s ⇒ 落成 %@ %.2f s",
+                                         cropSecs, picEnd, bodySecs, fitWav.lastPathComponent, landedSecs))
+            } else if padSecs > 0.05 {
+                VoiceJournal.line(String(format: "结尾补静音 %.2f s：画面到 %.2f s／交给回写那条到 %.2f s ⇒ 落成 %@ %.2f s",
+                                         padSecs, picEnd, bodySecs, fitWav.lastPathComponent, landedSecs))
+            } else {
+                VoiceJournal.line(String(format: "结尾对齐到 %.2f s：画面到 %.2f s ⇒ 落成 %@ %.2f s",
+                                         landedSecs, picEnd, fitWav.lastPathComponent, landedSecs))
+            }
             fedWav = fitWav
             padWav = fitWav
+            fedSecs = landedSecs
         } else {
             VoiceJournal.line(String(format: "结尾不用补：%.2f s 已盖住画面末尾 %.2f s", audioSecs, picEnd))
         }
@@ -605,7 +622,7 @@ final class VoiceEngine {
             VoiceJournal.line("原打算叫 \(outputVideo.lastPathComponent)，换成 \(landed.lastPathComponent)")
         }
         return BackResult(mux: won, landed: landed, padWav: padWav, padSecs: padSecs,
-                          fedSecs: audioSecs + padSecs)
+                          fedSecs: fedSecs)
     }
 
     /// 一行要念的话。`startSecs` = 它在**原片**上的起点（提台词那一窗第一个字的时刻）。

@@ -64,15 +64,15 @@ enum LipSync {
                                  videoSecs, sourceStart, renderW, renderH, rotation.degrees))
 
         // 驱动音频可能是普通音频文件，也可能直接指回源视频（用原声）：视频容器走音轨解出，
-        // 音频文件走原来的 loadWAV16K，两边都只解到源视频长度多一点。
+        // 音频文件走原来的 loadWAV16K。视频页没有处理前语速设定，这里整条读进来后统一
+        // 用 WSOLA 拉到源视频长度（只改时长、音高不动），避免驱动比视频长时把尾巴截掉。
         let drivingAsset = AVURLAsset(url: drivingAudio)
         let rawLoaded: [Float]
         if drivingAsset.tracks(withMediaType: .video).first != nil {
             rawLoaded = try VideoClip.extractAudio(drivingAudio,
-                                                   say: { VoiceJournal.line("改嘴驱动音轨：" + $0) },
-                                                   maxSecs: videoSecs + 0.5)
+                                                   say: { VoiceJournal.line("改嘴驱动音轨：" + $0) })
         } else {
-            rawLoaded = try AudioProcessor.loadWAV16K(drivingAudio, maxSeconds: videoSecs + 0.5)
+            rawLoaded = try AudioProcessor.loadWAV16K(drivingAudio)
         }
         guard !rawLoaded.isEmpty else {
             throw ChainError.input("\(drivingAudio.lastPathComponent) 解出来是空音频")
@@ -81,15 +81,28 @@ enum LipSync {
         guard videoFrames > 0 else {
             throw ChainError.input("源视频太短，算不出音频样本数")
         }
-        let driving = Array(rawLoaded.prefix(videoFrames))
-        let drivingSecs = Double(driving.count) / Double(AudioProcessor.sampleRate)
-        let audioLonger = rawLoaded.count >= videoFrames
-        onStage(String(format: "驱动音频：%.2f s（%s）",
-                       drivingSecs,
-                       audioLonger ? "比视频长，超出的截掉；视频长度不动" : "比视频短，末尾补静音；视频长度不动"))
-        VoiceJournal.line(String(format: "改嘴驱动音频 %@：%.2f s／源视频 %.2f s（%@）",
-                                 drivingAudio.lastPathComponent, drivingSecs, videoSecs,
-                                 audioLonger ? "截到视频长度" : "补静音到视频长度"))
+        // 成片音轨比画面轨短 0.1 s：AAC 编码尾帧可能带几十毫秒补齐，
+        // 留出这 0.1 s 才不会把容器时长顶到源视频时长之外。
+        let audioTarget = videoFrames > 1600 ? videoFrames - 1600 : videoFrames
+        let drivingSourceSecs = Double(rawLoaded.count) / Double(AudioProcessor.sampleRate)
+        let fitRate = Double(rawLoaded.count) / Double(max(1, audioTarget))
+        var fitted = rawLoaded
+        if rawLoaded.count != audioTarget {
+            if fitRate > 0.05 && fitRate < 20 {
+                fitted = PostProcessor.timeStretch(rawLoaded, rate: fitRate)
+            }
+            if fitted.count > audioTarget {
+                fitted.removeLast(fitted.count - audioTarget)
+            } else if fitted.count < audioTarget {
+                fitted.append(contentsOf: [Float](repeating: 0, count: audioTarget - fitted.count))
+            }
+        }
+        let driving = fitted
+        let fittedSecs = Double(driving.count) / Double(AudioProcessor.sampleRate)
+        onStage(String(format: "驱动音频：%.2f s → 对齐源视频 %.2f s（倍率 %.4f×，音高不变）",
+                       drivingSourceSecs, fittedSecs, fitRate))
+        VoiceJournal.line(String(format: "改嘴驱动音频 %@：%.2f s → 自动对齐源视频 %.2f s（倍率 %.4f×，音高不变）",
+                                 drivingAudio.lastPathComponent, drivingSourceSecs, fittedSecs, fitRate))
 
         onStage("算 Wav2Lip mel…")
         let mel = Wav2LipMel.mel(driving)
@@ -97,11 +110,6 @@ enum LipSync {
         guard melFrames > 0 else {
             throw ChainError.input("驱动音频算不出 mel 帧")
         }
-
-        // 成片音轨比画面轨短 0.1 s：AAC 编码尾帧可能带几十毫秒补齐，
-        // 留出这 0.1 s 才不会把容器时长顶到源视频时长之外。
-        let audioTarget = videoFrames > 1600 ? videoFrames - 1600 : videoFrames
-        let fittedSecs = Double(audioTarget) / Double(AudioProcessor.sampleRate)
 
         let tmpDir = fm.temporaryDirectory
         let tag = UUID().uuidString
@@ -133,7 +141,7 @@ enum LipSync {
                                            renderURL: renderURL,
                                            graph: graph, outName: outName,
                                            mel: mel, melFrames: melFrames,
-                                           audioEnd: drivingSecs,
+                                           audioEnd: fittedSecs,
                                            onStage: onStage)
             graph.close()
             onStage(String(format: "画面改完：%d 帧／改嘴 %d 帧／人脸漏检 %d 次｜开始合音轨…",
@@ -179,14 +187,14 @@ enum LipSync {
                              sourceVideoSecs: videoSecs,
                              outVideoSecs: outProbe.videoSecs,
                              outContainerSecs: outProbe.containerSecs,
-                             drivingSecs: drivingSecs,
+                             drivingSecs: drivingSourceSecs,
                              fittedAudioSecs: fittedSecs,
                              muxCfg: mux.cfgName,
                              bytes: bytes,
                              wall: wall)
             VoiceJournal.line(String(format: "改嘴完成：源视频 %.2f s → 成片画面 %.2f s／容器 %.2f s／音轨 %.2f s｜驱动 %.2f s→合轨音轨 %.2f s｜%d 帧（改嘴 %d／漏检 %d）｜%@｜%.1f MB｜%.1f s",
                                      videoSecs, outProbe.videoSecs, outProbe.containerSecs,
-                                     outProbe.audioSecs, drivingSecs, fittedSecs,
+                                     outProbe.audioSecs, drivingSourceSecs, fittedSecs,
                                      rendered.frames, rendered.edited, rendered.misses,
                                      mux.cfgName, Double(bytes) / 1_048_576, wall))
             return res

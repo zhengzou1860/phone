@@ -263,7 +263,7 @@ struct ContentView: View {
                                   url: $sourceURL, slot: .source)
                         refSlot
                         sampleList()
-                        paramSection
+                        paramSection()
                         if !pickNote.isEmpty {
                             Text(pickNote).font(.caption).foregroundColor(.secondary)
                         }
@@ -477,7 +477,7 @@ struct ContentView: View {
     // MARK: - 链外旋钮：音高 / 语速
 
     @ViewBuilder
-    private var paramSection: some View {
+    private func paramSection(showSpeed: Bool = true) -> some View {
         VStack(alignment: .leading, spacing: 10) {
             Text("音高").font(.headline)
             HStack {
@@ -491,16 +491,18 @@ struct ContentView: View {
                 Text("加在④声码之后的波形上（链外移调，官方模型自己没这个参数）：只动音高不动时长。男声转女声一般抬 +2 ~ +5。")
             }
 
-            Text("语速").font(.headline)
-            HStack {
-                Text(String(format: "%.2f×", speed))
-                    .frame(width: 80, alignment: .leading)
-                Slider(value: $speed, in: 0.5...2.0, step: 0.05)
-            }
-            Button("原速") { speed = 1.0 }
-                .buttonStyle(.bordered)
-            HelpFold("语速说明") {
-                Text(">1 更快、<1 更慢。音频换声和文字朗读都在链外用 WSOLA 拉伸，只改时长、音高不动；改嘴时驱动仍会按源视频长度裁掉或补静音，不会改变成片时长。")
+            if showSpeed {
+                Text("语速").font(.headline)
+                HStack {
+                    Text(String(format: "%.2f×", speed))
+                        .frame(width: 80, alignment: .leading)
+                    Slider(value: $speed, in: 0.5...2.0, step: 0.05)
+                }
+                Button("原速") { speed = 1.0 }
+                    .buttonStyle(.bordered)
+                HelpFold("语速说明") {
+                    Text(">1 更快、<1 更慢。音频换声和文字朗读都在链外用 WSOLA 拉伸，只改时长、音高不动（「视频」标签不用这个设定，驱动音频会自动对齐到源视频长度）。")
+                }
             }
 
             Divider()
@@ -1966,7 +1968,10 @@ struct ContentView: View {
                         .font(.caption)
                         .foregroundColor(.orange)
                 }
-                paramSection
+                paramSection(showSpeed: false)
+                Text("视频不使用处理前的语速设定：驱动音频会自动对齐到源视频长度（音高不变），成片和源视频一样长。")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
             } else {
                 Text("主模型还没下好：改嘴前要先用它把驱动声音换成样本音色。去「声音」标签第一格点「下载模型」（581 MB）。")
                     .font(.body)
@@ -2110,7 +2115,7 @@ struct ContentView: View {
                 .disabled(!lipCanStart)
 
             HelpFold("改嘴说明") {
-                Text("按三步走：① 选视频；② 选一个样本音色；③ 选驱动——可以用一段音频先换成样本音色，也可以输入文字或选文本文件用样本音色合成。文字同样支持节奏/情绪标记（拉长~、重读*字*、轻读(字)、[停 0.8s]、[温柔] 等）。之后在手机 CPU 上跑 Wav2Lip 96 ONNX，只找画面里最大的那张脸，嘴型按驱动声音重做；画质会偏糊、中文以基础口型为主，个人自用/非商用。成片画面重新编码成 H.264，时长/帧时间线严格跟源视频走：驱动音频长了截掉、短了末尾补静音，不会为了迁就音频改视频长度。手机 CPU 逐帧推理比较慢，先拿短片试；跑的时候别锁屏。")
+                Text("按三步走：① 选视频；② 选一个样本音色；③ 选驱动——可以用一段音频先换成样本音色，也可以输入文字或选文本文件用样本音色合成。文字同样支持节奏/情绪标记（拉长~、重读*字*、轻读(字)、[停 0.8s]、[温柔] 等）。之后在手机 CPU 上跑 Wav2Lip 96 ONNX，只找画面里最大的那张脸，嘴型按驱动声音重做；画质会偏糊、中文以基础口型为主，个人自用/非商用。成片画面重新编码成 H.264，时长/帧时间线严格跟源视频走：驱动音频会自动用 WSOLA 拉伸/压缩到源视频长度（音高不变），不会为了迁就音频改视频长度。手机 CPU 逐帧推理比较慢，先拿短片试；跑的时候别锁屏。")
             }
 
             if isLipping || !lipStatus.isEmpty {
@@ -2192,16 +2197,16 @@ struct ContentView: View {
         lipNote = ""
         lipOutURL = nil
         lipPreview.unload()
-        let rate = speed
+        let rate = 1.0
         if voiceOnly {
-            VoiceJournal.line(String(format: "点「只对源视频换声」源=%@ 样本=「%@」音高 %+.0f 半音／语速 %.2f×／去男声 %@",
+            VoiceJournal.line(String(format: "点「只对源视频换声」源=%@ 样本=「%@」音高 %+.0f 半音／视频固定原速（音频对齐源视频长度）／去男声 %@",
                                      video.lastPathComponent, sample.info.name,
-                                     semitones, rate, dropMale ? "开" : "关"))
+                                     semitones, dropMale ? "开" : "关"))
         } else {
             let driverName = mode == .audio ? (audio?.lastPathComponent ?? "-") : "文字 \(text.count) 字"
-            VoiceJournal.line(String(format: "点「用样本声音驱动并改嘴」源=%@ 样本=「%@」驱动=%@（%@）音高 %+.0f 半音／语速 %.2f×／去男声 %@",
+            VoiceJournal.line(String(format: "点「用样本声音驱动并改嘴」源=%@ 样本=「%@」驱动=%@（%@）音高 %+.0f 半音／视频固定原速（音频对齐源视频长度）／去男声 %@",
                                      video.lastPathComponent, sample.info.name, driverName, mode.rawValue,
-                                     semitones, rate, dropMale ? "开" : "关"))
+                                     semitones, dropMale ? "开" : "关"))
         }
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
         let output = docs.appendingPathComponent("\(voiceOnly ? "video_voice" : "video_lip")_\(Int(Date().timeIntervalSince1970)).mp4")
