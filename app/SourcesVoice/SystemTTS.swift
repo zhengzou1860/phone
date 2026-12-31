@@ -240,6 +240,7 @@ final class TTSPump: NSObject, AVSpeechSynthesizerDelegate {
     private let synth = AVSpeechSynthesizer()
     private let voice: AVSpeechSynthesisVoice?
     /// 系统 TTS 的语速档位（默认 0.5 = AVSpeechUtteranceDefaultSpeechRate），按用户倍率缩放后夹在允许区间内。
+    private let baseSpeed: Double
     private let speechRate: Float
     private let lock = NSLock()
     private var converter: AVAudioConverter?
@@ -262,7 +263,9 @@ final class TTSPump: NSObject, AVSpeechSynthesizerDelegate {
     init(voice: AVSpeechSynthesisVoice?, speed: Double = 1.0) {
         // 语音挂在 utterance 上就行：AVSpeechSynthesizer 自己没有 voice 这个属性（CI 编译器报的）。
         self.voice = voice
-        let scaled = Double(AVSpeechUtteranceDefaultSpeechRate) * speed
+        let safeSpeed = max(0.1, speed)
+        self.baseSpeed = safeSpeed
+        let scaled = Double(AVSpeechUtteranceDefaultSpeechRate) * safeSpeed
         self.speechRate = Float(min(max(scaled, Double(AVSpeechUtteranceMinimumSpeechRate)),
                                     Double(AVSpeechUtteranceMaximumSpeechRate)))
         super.init()
@@ -270,14 +273,23 @@ final class TTSPump: NSObject, AVSpeechSynthesizerDelegate {
     }
 
     /// 念一句。等满硬上限仍一个样本都没有才抛错（A0 的判据；0.1/20 已经把它答成「通」了）。
-    func speak(_ sentence: String) throws -> [Float] {
+    /// 节奏/情绪标记里的段内样式：rateScale 叠在全局语速上，pitchSemitones 走系统音高倍率，volumeScale 在 PCM 上做增益。
+    func speak(_ sentence: String, rateScale: Double = 1.0,
+               pitchSemitones: Double = 0.0, volumeScale: Double = 1.0) throws -> [Float] {
         let t0 = Date()
         report.sentences += 1
         let c = Call()
         bump { self.current = c }
         let utt = AVSpeechUtterance(string: sentence)
         utt.voice = voice
-        utt.rate = speechRate
+        let callScaled = Double(AVSpeechUtteranceDefaultSpeechRate) * baseSpeed * rateScale
+        let callRate = Float(min(max(callScaled, Double(AVSpeechUtteranceMinimumSpeechRate)),
+                                 Double(AVSpeechUtteranceMaximumSpeechRate)))
+        utt.rate = callRate
+        if abs(pitchSemitones) > 1e-6 {
+            let mult = pow(2.0, pitchSemitones / 12.0)
+            utt.pitchMultiplier = Float(min(max(mult, 0.5), 2.0))
+        }
         synth.write(utt) { [weak self] buf in
             guard let self = self else { return }
             self.lock.lock()
@@ -341,7 +353,7 @@ final class TTSPump: NSObject, AVSpeechSynthesizerDelegate {
             }
         }
         // 收摊：只看本句。有数据 +（见过 marker 就再静默 afterMarker，否则静默 idleClose）。
-        let est = max(1.0, Double(sentence.count) / 4.1)
+        let est = max(1.0, Double(sentence.count) / 4.1 / max(0.1, baseSpeed * rateScale))
         let hardCap = 20.0 + est * 6
         var waited = 0.0
         var closedClean = false
@@ -375,8 +387,14 @@ final class TTSPump: NSObject, AVSpeechSynthesizerDelegate {
         // 统计和取值都在锁里做一次：`c.got` 是回调线程在锁里往上长的，锁外读它（含 return 那份拷贝）
         // 会和刚好已进身份比对、还持着锁的在途回调撞上。
         var samples: [Float] = []
+        let gain = Float(min(max(volumeScale, 0.0), 2.0))
         bump {
             samples = c.got
+            if abs(gain - 1.0) > 1e-6 {
+                for i in samples.indices {
+                    samples[i] = max(-1.0, min(1.0, samples[i] * gain))
+                }
+            }
             for v in samples {
                 let a = abs(v)
                 if a > report.peak { report.peak = a }

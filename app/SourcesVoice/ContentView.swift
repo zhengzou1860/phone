@@ -108,6 +108,8 @@ struct ContentView: View {
 
     // 读小说：文本 → 系统 TTS → 现有样本那条链（②③④）。音色仍然来自上面选中的样本。
     @State private var novelText = ""
+    @State private var novelSelection = NSRange(location: 0, length: 0)
+    @State private var novelEditing = false
     /// 「文件模式」：选了 txt 就用这份全文，界面不再把它塞进编辑器（几十万字塞进去滚动会卡）。
     @State private var novelFileURL: URL?
     @State private var novelFileText = ""
@@ -142,6 +144,8 @@ struct ContentView: View {
     @State private var lipAudioURL: URL?
     @State private var lipDriverMode: LipDriverMode = .audio
     @State private var lipText = ""
+    @State private var lipSelection = NSRange(location: 0, length: 0)
+    @State private var lipEditing = false
     @State private var lipTextFileName = ""
     @State private var lipTextNote = ""
     @State private var isLipping = false
@@ -231,6 +235,8 @@ struct ContentView: View {
     /// 焦点位和 UIResponder 双管：焦点位保证 SwiftUI 这一侧认账，responder 链兜住原生输入视图。
     private func hideKeyboard() {
         focusedInput = nil
+        novelEditing = false
+        lipEditing = false
         UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder),
                                         to: nil, from: nil, for: nil)
     }
@@ -1359,7 +1365,7 @@ struct ContentView: View {
             }
 
             HelpFold("读小说说明") {
-                Text("音色用「样本清单」里点中的那个，没点就用 ② 那段参考；嗓音从手机自带的中文语音里挑，「试听」只外放念一句、不跑链。实测链子 ≈2.5× 实时 ⇒ 6000 字一章约 12 分钟。整片过链、转完立刻写盘，所以章多长都不撑内存，上限只剩这台机剩下的盘。")
+                Text("音色用「样本清单」里点中的那个，没点就用 ② 那段参考；嗓音从手机自带的中文语音里挑，「试听」只外放念一句、不跑链。实测链子 ≈2.5× 实时 ⇒ 6000 字一章约 12 分钟。整片过链、转完立刻写盘，所以章多长都不撑内存，上限只剩这台机剩下的盘。文字里可用节奏/情绪标记（输入框下方点选或手打）：字~ 拉长、*字* 重读、(字) 轻读、[停 0.8s] 停顿、[温柔] 等情绪管到句号结束。")
             }
 
             if isReading || !readStatus.isEmpty {
@@ -1515,7 +1521,7 @@ struct ContentView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.accentColor.opacity(0.5)))
         } else {
-            if focusedInput == .novel {
+            if novelEditing {
                 HStack {
                     Spacer()
                     Button("收起键盘") { hideKeyboard() }
@@ -1523,14 +1529,22 @@ struct ContentView: View {
                         .buttonStyle(.bordered)
                 }
             }
-            TextEditor(text: $novelText)
-                .font(.body)
+            MarkupTextEditor(text: $novelText,
+                             selection: $novelSelection,
+                             isFocused: novelEditing,
+                             isEditable: !isReading,
+                             onFocusChange: { inside in
+                                 if inside { focusedInput = nil }
+                                 novelEditing = inside
+                             })
+                .frame(maxWidth: .infinity)
                 .frame(height: 170)
                 .padding(6)
                 .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.gray.opacity(0.35)))
-                .focused($focusedInput, equals: .novel)
-                .scrollDismissesKeyboard(.immediately)
-                .disabled(isReading)
+            MarkupToolbar(text: $novelText,
+                          selection: $novelSelection,
+                          isFocused: novelEditing,
+                          disabled: isReading)
         }
     }
 
@@ -1987,7 +2001,7 @@ struct ContentView: View {
                     Spacer()
                 }
                 if lipTextFileName.isEmpty {
-                    if focusedInput == .lipText {
+                    if lipEditing {
                         HStack {
                             Spacer()
                             Button("收起键盘") { hideKeyboard() }
@@ -1995,14 +2009,22 @@ struct ContentView: View {
                                 .buttonStyle(.bordered)
                         }
                     }
-                    TextEditor(text: $lipText)
-                        .font(.body)
+                    MarkupTextEditor(text: $lipText,
+                                     selection: $lipSelection,
+                                     isFocused: lipEditing,
+                                     isEditable: !isLipping,
+                                     onFocusChange: { inside in
+                                         if inside { focusedInput = nil }
+                                         lipEditing = inside
+                                     })
+                        .frame(maxWidth: .infinity)
                         .frame(height: 150)
                         .padding(6)
                         .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.gray.opacity(0.35)))
-                        .focused($focusedInput, equals: .lipText)
-                        .scrollDismissesKeyboard(.immediately)
-                        .disabled(isLipping)
+                    MarkupToolbar(text: $lipText,
+                                  selection: $lipSelection,
+                                  isFocused: lipEditing,
+                                  disabled: isLipping)
                 } else {
                     VStack(alignment: .leading, spacing: 6) {
                         Text("文本文件：\(lipTextFileName)／\(lipText.count) 字")
@@ -2042,7 +2064,7 @@ struct ContentView: View {
                 .disabled(!lipCanStart)
 
             HelpFold("改嘴说明") {
-                Text("按三步走：① 选视频；② 选一个样本音色；③ 选驱动——可以用一段音频先换成样本音色，也可以输入文字或选文本文件用样本音色合成。之后在手机 CPU 上跑 Wav2Lip 96 ONNX，只找画面里最大的那张脸，嘴型按驱动声音重做；画质会偏糊、中文以基础口型为主，个人自用/非商用。成片画面重新编码成 H.264，时长/帧时间线严格跟源视频走：驱动音频长了截掉、短了末尾补静音，不会为了迁就音频改视频长度。手机 CPU 逐帧推理比较慢，先拿短片试；跑的时候别锁屏。")
+                Text("按三步走：① 选视频；② 选一个样本音色；③ 选驱动——可以用一段音频先换成样本音色，也可以输入文字或选文本文件用样本音色合成。文字同样支持节奏/情绪标记（拉长~、重读*字*、轻读(字)、[停 0.8s]、[温柔] 等）。之后在手机 CPU 上跑 Wav2Lip 96 ONNX，只找画面里最大的那张脸，嘴型按驱动声音重做；画质会偏糊、中文以基础口型为主，个人自用/非商用。成片画面重新编码成 H.264，时长/帧时间线严格跟源视频走：驱动音频长了截掉、短了末尾补静音，不会为了迁就音频改视频长度。手机 CPU 逐帧推理比较慢，先拿短片试；跑的时候别锁屏。")
             }
 
             if isLipping || !lipStatus.isEmpty {

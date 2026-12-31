@@ -1018,9 +1018,25 @@ final class VoiceEngine {
                    onStage: @escaping (String) -> Void = { VoiceJournal.line($0) }) async throws -> NovelResult {
         let dir = modelDir
         return try await Task.detached(priority: .userInitiated) {
-            let sents = SystemTTS.sentences(from: text)
-            guard !sents.isEmpty else { throw ChainError.input("文本切完是空的（全是空白？）") }
-            let est = Double(text.count) / 4.1 / max(0.1, rate)  // PC 实测：系统 TTS 念中文 ≈4.1 字/秒
+            let events = SpeechMarkup.parse(text)
+            var speakTotal = 0
+            var pauseCount = 0
+            var speechChars = 0
+            var pauseSecs = 0.0
+            for e in events {
+                switch e {
+                case .speak(let t, _):
+                    speakTotal += 1
+                    speechChars += t.count
+                case .pause(let s):
+                    pauseCount += 1
+                    pauseSecs += s
+                }
+            }
+            guard speakTotal > 0 else {
+                throw ChainError.input("文本里没有可朗读的文字（全是空白或标记）")
+            }
+            let est = Double(speechChars) / 4.1 / max(0.1, rate) + pauseSecs  // PC 实测：系统 TTS 念中文 ≈4.1 字/秒
             let cap = VoiceEngine.novelSecondsCap(dir: outputWav.deletingLastPathComponent())
             guard est <= cap else {
                 throw ChainError.input(String(format: "%d 字 ≈ %.0f 分钟音频，这台机剩下的盘只够 %.0f 分钟"
@@ -1029,13 +1045,14 @@ final class VoiceEngine {
             }
             // 实测两个倍率：合成 ≈5.5× 实时、整链 ≈2.5× 实时 ⇒ 墙钟约 = 音频秒×(1/5.5+1/2.5)
             let estWall = est * (1.0 / 5.5 + 1.0 / 2.5)
-            VoiceJournal.line(String(format: "读小说预算：%d 字 ≈ %.1f 分钟音频 ≈ 盘上 %.1f MB ≈ 墙钟 %.0f 分钟（盘剩 %.0f 分钟额度）",
-                                     text.count, est / 60, est * VoiceEngine.novelBytesPerSecond / 1e6,
+            VoiceJournal.line(String(format: "读小说预算：%d 字 → %d 段朗读 + %d 处停顿（共 %.1f s）≈ %.1f 分钟音频 ≈ 盘上 %.1f MB ≈ 墙钟 %.0f 分钟（盘剩 %.0f 分钟额度）",
+                                     text.count, speakTotal, pauseCount, pauseSecs, est / 60,
+                                     est * VoiceEngine.novelBytesPerSecond / 1e6,
                                      estWall / 60, cap / 60))
             let voice = SystemTTS.pickVoice(identifier: voiceID)
             let how = voice.map { "语音 \($0.identifier)（\($0.language)）" } ?? "系统默认语音"
-            VoiceJournal.line(String(format: "读小说开跑：%d 字 → %d 句／语速 %.2f×／%@／装了的中文 voice %d 个／会话 %@",
-                                     text.count, sents.count, rate, how,
+            VoiceJournal.line(String(format: "读小说开跑：%d 字 → %d 段朗读 + %d 处停顿（%.1f s）／语速 %.2f×／%@／装了的中文 voice %d 个／会话 %@",
+                                     text.count, speakTotal, pauseCount, pauseSecs, rate, how,
                                      SystemTTS.chineseVoices().count, SystemTTS.sessionLine()))
             onStage("TTS 探针：\(how)")
 
@@ -1062,36 +1079,67 @@ final class VoiceEngine {
             var pending: [Float] = []
             var passes = 0
             var outSamples = 0
+            let sr = SystemTTS.sampleRate
+            var speakDone = 0
             let t0 = Date()
-            for (i, s) in sents.enumerated() {
-                pending.append(contentsOf: try pump.speak(s))
-                let last = (i == sents.count - 1)
-                if Double(pending.count) / SystemTTS.sampleRate >= VoiceEngine.novelPassSeconds || last {
-                    passes += 1
-                    let inSec = Double(pending.count) / SystemTTS.sampleRate
-                    VoiceJournal.line(String(format: "第 %d 片：%d/%d 句，进链 %.1f s（累计音频 %.1f s）",
-                                             passes, i + 1, sents.count, inSec, pump.report.seconds))
-                    onStage(String(format: "第 %d 片进链（%.0f s 音频，累计 %d/%d 句）",
-                                   passes, inSec, i + 1, sents.count))
-                    // 一片走完「转换 → 移调 → 落盘」就全部丢掉，下一片重新分配：
-                    // 常驻内存因此只有这一片，和整章多长无关。
-                    let shaped = PostProcessor.pitchShift(
-                        try driver.convert(source: pending, sample: parts), cents: pitchCents)
-                    try outWriter.append(shaped)
-                    try rawWriter.append(pending)
-                    outSamples += shaped.count
-                    let done = Double(outSamples) / SystemTTS.sampleRate
-                    VoiceJournal.line(String(format: "第 %d 片落盘：累计输出 %.1f s／两个文件共 %.1f MB（墙钟 %.0f s）",
-                                             passes, done,
-                                             done * VoiceEngine.novelBytesPerSecond / 1e6,
-                                             Date().timeIntervalSince(t0)))
-                    onStage(String(format: "第 %d 片已落盘：累计 %.0f s 音频（%.1f MB）",
-                                   passes, done, done * VoiceEngine.novelBytesPerSecond / 1e6))
-                    pending.removeAll(keepingCapacity: true)
-                } else if i % 10 == 9 {
-                    onStage(String(format: "念到第 %d/%d 句，累计 %.0f s 音频", i + 1, sents.count, pump.report.seconds))
+
+            func flushPending() throws {
+                guard !pending.isEmpty else { return }
+                passes += 1
+                let inSec = Double(pending.count) / sr
+                VoiceJournal.line(String(format: "第 %d 片：第 %d/%d 段，进链 %.1f s（累计音频 %.1f s）",
+                                         passes, speakDone, speakTotal, inSec, pump.report.seconds))
+                onStage(String(format: "第 %d 片进链（%.0f s 音频，已念 %d/%d 段）",
+                               passes, inSec, speakDone, speakTotal))
+                // 一片走完「转换 → 移调 → 落盘」就全部丢掉，下一片重新分配：
+                // 常驻内存因此只有这一片，和整章多长无关。
+                let shaped = PostProcessor.pitchShift(
+                    try driver.convert(source: pending, sample: parts), cents: pitchCents)
+                try outWriter.append(shaped)
+                try rawWriter.append(pending)
+                outSamples += shaped.count
+                let done = Double(outSamples) / sr
+                VoiceJournal.line(String(format: "第 %d 片落盘：累计输出 %.1f s／两个文件共 %.1f MB（墙钟 %.0f s）",
+                                         passes, done,
+                                         done * VoiceEngine.novelBytesPerSecond / 1e6,
+                                         Date().timeIntervalSince(t0)))
+                onStage(String(format: "第 %d 片已落盘：累计 %.0f s 音频（%.1f MB）",
+                               passes, done, done * VoiceEngine.novelBytesPerSecond / 1e6))
+                pending.removeAll(keepingCapacity: true)
+            }
+
+            for e in events {
+                switch e {
+                case .speak(let segment, let style):
+                    let samples = try pump.speak(segment,
+                                                 rateScale: style.rateScale,
+                                                 pitchSemitones: style.pitchSemitones,
+                                                 volumeScale: style.volumeScale)
+                    pending.append(contentsOf: samples)
+                    speakDone += 1
+                    if Double(pending.count) / sr >= VoiceEngine.novelPassSeconds {
+                        try flushPending()
+                    } else if speakDone % 10 == 0 {
+                        onStage(String(format: "念到第 %d/%d 段，累计 %.0f s 音频",
+                                       speakDone, speakTotal, pump.report.seconds))
+                    }
+                case .pause(let secs):
+                    // 停顿不进转换链：静音进 MeanVC 可能被脑补成噪声。先把前面的朗读落成一片，再直接写零。
+                    try flushPending()
+                    let n = Int((secs * sr).rounded())
+                    if n > 0 {
+                        let zeros = [Float](repeating: 0, count: n)
+                        try outWriter.append(zeros)
+                        try rawWriter.append(zeros)
+                        outSamples += n
+                        let done = Double(outSamples) / sr
+                        VoiceJournal.line(String(format: "写停顿 %.2f s：静音 %d 样本直接落盘（不进转换链），累计输出 %.1f s",
+                                                 secs, n, done))
+                        onStage(String(format: "写停顿 %.2f s（累计 %.0f s 音频）", secs, done))
+                    }
                 }
             }
+            try flushPending()
             pump.finish()
             // 先收输出那份：收尾现在能抛（seek 是 throws 的），他要听的文件先落定，
             // 免得原声那步炸了把两个都留在「头里长度还是 0」的状态。
