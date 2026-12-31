@@ -50,8 +50,11 @@ enum LipSync {
         }
         let transform = vt.preferredTransform
         guard let rotation = rotationMode(transform) else {
-            throw ChainError.input("这个视频的旋转/镜像方向不是常见的 0/90/180/270 度，"
-                                   + "先用别的软件另存成普通方向的视频再改嘴")
+            throw ChainError.input(String(format: "这个视频的旋转/镜像方向不是常见的 0/90/180/270 度"
+                                                + "（a=%.4f b=%.4f c=%.4f d=%.4f），"
+                                                + "先用别的软件另存成普通方向的视频再改嘴",
+                                           Double(transform.a), Double(transform.b),
+                                           Double(transform.c), Double(transform.d)))
         }
         let renderW = rotation.swapsAxes ? rawH : rawW
         let renderH = rotation.swapsAxes ? rawW : rawH
@@ -60,8 +63,8 @@ enum LipSync {
         }
         onStage(String(format: "读源视频：%.2f s／%d×%d%@",
                        videoSecs, renderW, renderH, rotation == .none ? "" : "（已按旋转方向摆正）"))
-        VoiceJournal.line(String(format: "改嘴开始：源视频 %.2f s（起点 %.3f s／%d×%d／%d°）",
-                                 videoSecs, sourceStart, renderW, renderH, rotation.degrees))
+        VoiceJournal.line(String(format: "改嘴开始：源视频 %.2f s（起点 %.3f s／%d×%d／%@）",
+                                 videoSecs, sourceStart, renderW, renderH, rotation.label))
 
         // 驱动音频可能是普通音频文件，也可能直接指回源视频（用原声）：视频容器走音轨解出，
         // 音频文件走原来的 loadWAV16K。视频页没有处理前语速设定，这里整条读进来后统一
@@ -229,13 +232,22 @@ enum LipSync {
     }
 
     private static func rotationMode(_ t: CGAffineTransform) -> VideoRotation? {
-        let eps: CGFloat = 0.01
         let a = t.a, b = t.b, c = t.c, d = t.d
+        // 相册导出有时会在方向矩阵里带上统一缩放，先把两列各自归一化再认方向。
+        let k1 = sqrt(a * a + b * b), k2 = sqrt(c * c + d * d)
+        guard k1 > 1e-6, k2 > 1e-6, abs(k1 - k2) <= 0.02 * max(k1, k2) else { return nil }
+        let k = (k1 + k2) / 2
+        let na = a / k, nb = b / k, nc = c / k, nd = d / k
+        let eps: CGFloat = 0.02
         func near(_ x: CGFloat, _ v: CGFloat) -> Bool { abs(x - v) <= eps }
-        if near(a, 1) && near(b, 0) && near(c, 0) && near(d, 1) { return .none }
-        if near(a, 0) && near(b, 1) && near(c, -1) && near(d, 0) { return .cw90 }
-        if near(a, 0) && near(b, -1) && near(c, 1) && near(d, 0) { return .ccw90 }
-        if near(a, -1) && near(b, 0) && near(c, 0) && near(d, -1) { return .half }
+        if near(na, 1) && near(nb, 0) && near(nc, 0) && near(nd, 1) { return .none }
+        if near(na, 0) && near(nb, 1) && near(nc, -1) && near(nd, 0) { return .cw90 }
+        if near(na, 0) && near(nb, -1) && near(nc, 1) && near(nd, 0) { return .ccw90 }
+        if near(na, -1) && near(nb, 0) && near(nc, 0) && near(nd, -1) { return .half }
+        if near(na, -1) && near(nb, 0) && near(nc, 0) && near(nd, 1) { return .mirror }
+        if near(na, 1) && near(nb, 0) && near(nc, 0) && near(nd, -1) { return .mirrorHalf }
+        if near(na, 0) && near(nb, 1) && near(nc, 1) && near(nd, 0) { return .mirrorCW90 }
+        if near(na, 0) && near(nb, -1) && near(nc, -1) && near(nd, 0) { return .mirrorCCW90 }
         return nil
     }
 
@@ -360,20 +372,34 @@ enum LipSync {
 
 private enum VideoRotation {
     case none, cw90, ccw90, half
+    case mirror, mirrorHalf, mirrorCW90, mirrorCCW90
 
     var swapsAxes: Bool {
         switch self {
-        case .cw90, .ccw90: return true
-        case .none, .half: return false
+        case .cw90, .ccw90, .mirrorCW90, .mirrorCCW90: return true
+        case .none, .half, .mirror, .mirrorHalf: return false
         }
     }
 
     var degrees: Int {
         switch self {
-        case .none: return 0
-        case .cw90: return 90
-        case .ccw90: return 270
-        case .half: return 180
+        case .none, .mirror: return 0
+        case .cw90, .mirrorCW90: return 90
+        case .half, .mirrorHalf: return 180
+        case .ccw90, .mirrorCCW90: return 270
+        }
+    }
+
+    var label: String {
+        switch self {
+        case .none: return "0°"
+        case .cw90: return "90°"
+        case .ccw90: return "270°"
+        case .half: return "180°"
+        case .mirror: return "0°+镜像"
+        case .mirrorHalf: return "180°+镜像"
+        case .mirrorCW90: return "90°+镜像"
+        case .mirrorCCW90: return "270°+镜像"
         }
     }
 }
@@ -761,6 +787,26 @@ private final class LipFrameWriter {
                 let drow = dy * dStride
                 for x in 0..<sw {
                     dp[drow + (sw - 1 - x)] = sp[srow + x]
+                }
+            case .mirror:
+                for x in 0..<sw {
+                    dp[y * dStride + (sw - 1 - x)] = sp[srow + x]
+                }
+            case .mirrorHalf:
+                let dy = sh - 1 - y
+                let drow = dy * dStride
+                for x in 0..<sw {
+                    dp[drow + x] = sp[srow + x]
+                }
+            case .mirrorCW90:
+                for x in 0..<sw {
+                    dp[x * dStride + y] = sp[srow + x]
+                }
+            case .mirrorCCW90:
+                let dx = sh - 1 - y
+                let dy = sw - 1
+                for x in 0..<sw {
+                    dp[(dy - x) * dStride + dx] = sp[srow + x]
                 }
             }
         }
