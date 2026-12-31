@@ -246,7 +246,8 @@ enum LipSync {
         let na = a / k1, nb = b / k1, nc = c / k2, nd = d / k2
         let eps: CGFloat = 0.02
         func near(_ x: CGFloat, _ v: CGFloat) -> Bool { abs(x - v) <= eps }
-        if near(na, 1) && near(nb, 0) && near(nc, 0) && near(nd, 1) { return .none }
+        // 返回类型是 Optional：这里写 .none 会被当成 nil，必须显式写 VideoRotation.none
+        if near(na, 1) && near(nb, 0) && near(nc, 0) && near(nd, 1) { return VideoRotation.none }
         if near(na, 0) && near(nb, 1) && near(nc, -1) && near(nd, 0) { return .cw90 }
         if near(na, 0) && near(nb, -1) && near(nc, 1) && near(nd, 0) { return .ccw90 }
         if near(na, -1) && near(nb, 0) && near(nc, 0) && near(nd, -1) { return .half }
