@@ -28,30 +28,36 @@ enum PostProcessor {
         var out = [Float](repeating: 0, count: outTarget + win)
         var norm = [Float](repeating: 0, count: outTarget + win)
 
-        // 参考＝上一段的后半；下一段在它前半 ±search 里找最像的一段，接上去才不"打格"
+        // 参考＝上一段的后半；下一段在它前半 ±search 里找最像的一段，接上去才不"打格"。
+        // 分析位置按输出时间绝对锚定（o*rate），不能拿上一段的 best 累加：那样搜索窗会够到
+        // 原速续接点（ncc=1），一路按原速放完再把尾巴原地反复拼，听起来就是没拉伸。
+        let last = max(0, x.count - win)
+        let radius = min(search, max(0, Int((Double(hop) * abs(1.0 - rate)).rounded()) - 1))
         var refTail = Array(x[hop..<win])
-        var pos = 0
         var o = 0
         while o + win <= out.count {
-            let center = pos + Int((Double(hop) * rate).rounded())
-            let last = max(0, x.count - win)
-            let hi = min(last, center + search)
-            let lo = max(0, min(center - search, hi))
-            var best = lo
-            var bestScore = -Double.greatestFiniteMagnitude
-            var c = lo
-            while c <= hi {
-                let s = ncc(refTail, Array(x[c..<min(c + hop, x.count)]))
-                if s > bestScore { bestScore = s; best = c }
-                c += 1
+            let best: Int
+            if o == 0 {
+                best = 0
+            } else {
+                let nominal = min(last, max(0, Int((Double(o) * rate).rounded())))
+                let lo = max(0, nominal - radius)
+                let hi = min(last, nominal + radius)
+                var pick = nominal
+                var bestScore = -Double.greatestFiniteMagnitude
+                var c = lo
+                while c <= hi {
+                    let s = ncc(refTail, Array(x[c..<min(c + hop, x.count)]))
+                    if s > bestScore { bestScore = s; pick = c }
+                    c += 1
+                }
+                best = pick
             }
             for i in 0..<win {
                 out[o + i] += x[best + i] * w[i]
                 norm[o + i] += w[i]
             }
-            guard best + win <= x.count else { break }
-            refTail = Array(x[(best + hop)..<(best + win)])
-            pos = best
+            refTail = Array(x[(best + hop)..<min(best + win, x.count)])
             o += hop
         }
         // 除回窗权重：50% 交叠的 Hann 每点累计≈1，但段首段尾和搜索跳变处不是

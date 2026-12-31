@@ -2136,6 +2136,16 @@ struct ContentView: View {
                         .frame(height: 220)
                         .background(Color.black)
                         .clipShape(RoundedRectangle(cornerRadius: 8))
+                    HStack(spacing: 10) {
+                        Text(String(format: "预览语速 %.2f×", lipPreview.rate))
+                            .font(.caption)
+                            .frame(width: 120, alignment: .leading)
+                        Slider(value: $lipPreview.rate, in: 0.5...2.0, step: 0.05)
+                            .frame(maxWidth: 240)
+                        Button("原速") { lipPreview.rate = 1.0 }
+                            .buttonStyle(.bordered)
+                            .font(.caption)
+                    }
                     HStack(spacing: 12) {
                         Button {
                             VoiceJournal.line("改嘴预览：播放")

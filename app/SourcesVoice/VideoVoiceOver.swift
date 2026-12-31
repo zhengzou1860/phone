@@ -180,6 +180,15 @@ final class MutedVideoPlayer: ObservableObject {
 @MainActor
 final class LipPreviewPlayer: ObservableObject {
     @Published var isPlaying = false
+    /// 预览语速 0.5–2.0，1.0 原速，音高不动；正在播时当场跟。
+    @Published var rate: Float {
+        didSet {
+            guard rate != oldValue else { return }
+            UserDefaults.standard.set(rate, forKey: "lipPlayRate")
+            if isPlaying { player.rate = rate }
+            VoiceJournal.line(String(format: "改嘴预览语速设成 %.2f×（音高不动）", rate))
+        }
+    }
     let player = AVPlayer()
 
     private var loadedPath = ""
@@ -188,6 +197,8 @@ final class LipPreviewPlayer: ObservableObject {
     private var endObserver: NSObjectProtocol?
 
     init() {
+        let saved = UserDefaults.standard.float(forKey: "lipPlayRate")
+        rate = (saved >= 0.5 && saved <= 2.0) ? saved : 1.0
         player.actionAtItemEnd = .pause
         endObserver = NotificationCenter.default.addObserver(
             forName: .AVPlayerItemDidPlayToEndTime, object: nil, queue: .main) { [weak self] note in
@@ -220,7 +231,9 @@ final class LipPreviewPlayer: ObservableObject {
             try? await Task.sleep(nanoseconds: 20_000_000)
         }
         guard loadedPath == url.path else { return }
-        player.replaceCurrentItem(with: AVPlayerItem(asset: asset))
+        let item = AVPlayerItem(asset: asset)
+        item.audioTimePitchAlgorithm = .timeDomain
+        player.replaceCurrentItem(with: item)
         VoiceJournal.line("改嘴预览已载入 \(url.lastPathComponent)（keys \(keysReady ? "齐了" : "等了 3 s 没齐")）")
     }
 
@@ -249,10 +262,11 @@ final class LipPreviewPlayer: ObservableObject {
             if seekDone { break }
             try? await Task.sleep(nanoseconds: 20_000_000)
         }
-        player.play()
+        player.playImmediately(atRate: rate)
         isPlaying = true
         let audioCount = player.currentItem?.asset.tracks(withMediaType: .audio).count ?? 0
-        VoiceJournal.line("改嘴预览：开播（音轨 \(audioCount) 条／静音 \(player.isMuted)／音量 \(String(format: "%.2f", player.volume))）")
+        VoiceJournal.line(String(format: "改嘴预览：开播（音轨 %d 条／静音 %@／音量 %.2f／语速 %.2f×）",
+                                 audioCount, player.isMuted ? "true" : "false", player.volume, rate))
     }
 
     func stop() {
