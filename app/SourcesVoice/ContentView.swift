@@ -500,7 +500,7 @@ struct ContentView: View {
             Button("原速") { speed = 1.0 }
                 .buttonStyle(.bordered)
             HelpFold("语速说明") {
-                Text(">1 更快、<1 更慢。音频换声在链外用 WSOLA 拉伸，只改时长、音高不动；文字朗读改系统 TTS 语速。改嘴时驱动仍会按源视频长度裁掉或补静音，不会改变成片时长。")
+                Text(">1 更快、<1 更慢。音频换声和文字朗读都在链外用 WSOLA 拉伸，只改时长、音高不动；改嘴时驱动仍会按源视频长度裁掉或补静音，不会改变成片时长。")
             }
 
             Divider()

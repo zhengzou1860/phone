@@ -1078,7 +1078,7 @@ final class VoiceEngine {
                 throw ChainError.input("既没在清单里选样本，也没有参考音频")
             }
 
-            let pump = TTSPump(voice: voice, speed: rate)
+            let pump = TTSPump(voice: voice, speed: 1.0)
             let rawWriter = try AudioProcessor.WAVWriter(url: rawTTSWav)
             let outWriter = try AudioProcessor.WAVWriter(url: outputWav)
             var pending: [Float] = []
@@ -1098,10 +1098,18 @@ final class VoiceEngine {
                                passes, inSec, speakDone, speakTotal))
                 // 一片走完「转换 → 移调 → 落盘」就全部丢掉，下一片重新分配：
                 // 常驻内存因此只有这一片，和整章多长无关。
+                let raw = pending
+                var spoken = pending
+                if abs(rate - 1.0) > 1e-6 {
+                    spoken = PostProcessor.timeStretch(spoken, rate: rate)
+                    VoiceJournal.line(String(format: "第 %d 片语速 %.2f×：%.2f s → %.2f s",
+                                             passes, rate, inSec,
+                                             Double(spoken.count) / sr))
+                }
                 let shaped = PostProcessor.pitchShift(
-                    try driver.convert(source: pending, sample: parts), cents: pitchCents)
+                    try driver.convert(source: spoken, sample: parts), cents: pitchCents)
                 try outWriter.append(shaped)
-                try rawWriter.append(pending)
+                try rawWriter.append(raw)
                 outSamples += shaped.count
                 let done = Double(outSamples) / sr
                 VoiceJournal.line(String(format: "第 %d 片落盘：累计输出 %.1f s／两个文件共 %.1f MB（墙钟 %.0f s）",

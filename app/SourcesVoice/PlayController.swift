@@ -13,12 +13,10 @@ import AVFoundation
 /// 顺带把这条 wav 的峰值/rms 写进磁盘日志：手机上「链子到底有没有出声」只有这一处能看出来，
 /// 别靠耳朵猜。
 ///
-/// ## 语速为什么不走 `AVAudioPlayer.rate`
-/// 那个也有 rate，但它是**变调的**（磁带快进那种：1.5× 等于把整条频谱抬 7 个半音）。
-/// 这一版 app 整个围着「音调得对上」做，快一点就变尖的声音不能用 ⇒ 播的时候走
-/// `AVAudioEngine` + `AVAudioUnitTimePitch`，`rate` 只改时长、`pitch` 钉死 0 音分。
-/// 引擎这条路真机上还没验过，起不来就退回原来那条 `AVAudioPlayer`（那一趟语速不生效，
-/// 状态行会写清走的哪条）。
+/// ## 语速怎么走
+/// `AVAudioPlayer.rate` 是变调的（磁带快进），`AVAudioEngine` + `AVAudioUnitTimePitch` 在真机上没验证过、
+/// 起不来就只能退回原速。这里改用 `AVPlayer`：`AVPlayerItem.audioTimePitchAlgorithm = .timeDomain`
+/// 让 rate 只改时长、音高钉死不动；播放中拖滑杆当场跟，不重播。
 @MainActor
 final class PlayController: NSObject, ObservableObject {
     @Published var isPlaying = false
@@ -32,24 +30,20 @@ final class PlayController: NSObject, ObservableObject {
     @Published var rate: Float {
         didSet {
             guard rate != oldValue else { return }
-            timePitch.rate = rate
             UserDefaults.standard.set(rate, forKey: "playRate")
+            if isPlaying { avPlayer.rate = rate }
             VoiceJournal.line(String(format: "语速设成 %.2f×（音高不动）", rate))
         }
     }
 
-    private let engine = AVAudioEngine()
-    private let node = AVAudioPlayerNode()
-    private let timePitch = AVAudioUnitTimePitch()
-    private var attached = false
-    /// 引擎起不来时的退路：那条只有原速。
-    private var player: AVAudioPlayer?
+    private let avPlayer = AVPlayer()
+    private var endObserver: NSObjectProtocol?
+    private var failObserver: NSObjectProtocol?
 
     override init() {
         let saved = UserDefaults.standard.float(forKey: "playRate")
         rate = (saved >= 0.5 && saved <= 2.0) ? saved : 1.0
         super.init()
-        timePitch.pitch = 0
     }
 
     func play(url: URL) {
@@ -64,77 +58,59 @@ final class PlayController: NSObject, ObservableObject {
         }
 
         status = ""
-        if !playWithEngine(url) {
-            playWithPlayer(url)
+        let item = AVPlayerItem(url: url)
+        item.audioTimePitchAlgorithm = .timeDomain
+        avPlayer.replaceCurrentItem(with: item)
+        avPlayer.automaticallyWaitsToMinimizeStalling = false
+        avPlayer.isMuted = false
+        avPlayer.volume = 1.0
+        endObserver = NotificationCenter.default.addObserver(
+            forName: .AVPlayerItemDidPlayToEndTime, object: item, queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                guard let s = self, s.playingURL == url else { return }
+                s.finishPlayback("放完了")
+            }
         }
+        failObserver = NotificationCenter.default.addObserver(
+            forName: .AVPlayerItemFailedToPlayToEndTime, object: item, queue: .main
+        ) { [weak self] note in
+            let err = note.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? Error
+            let msg = err?.localizedDescription ?? "未知"
+            Task { @MainActor in
+                guard let s = self, s.playingURL == url else { return }
+                s.finishPlayback("播放失败：\(msg)")
+                VoiceJournal.line("播放失败：\(msg)")
+            }
+        }
+        isPlaying = true
+        playingURL = url
+        avPlayer.playImmediately(atRate: rate)
+        status = String(format: "播放中（语速 %.2f×，音高不动）", rate)
+        VoiceJournal.line(String(format: "走 AVPlayer 播 %@：语速 %.2f×｜%@",
+                                 url.lastPathComponent, rate, formatText(url)))
         measure(url)
     }
 
-    /// 文件 → TimePitch → 输出。返回 false 就是没起来，调用方退回原速那条。
-    private func playWithEngine(_ url: URL) -> Bool {
-        do {
-            let file = try AVAudioFile(forReading: url)
-            if !attached {
-                engine.attach(node)
-                engine.attach(timePitch)
-                attached = true
-            }
-            // 每播一条重接：④ 的系统原声和链子成品的采样率不一定一样，接死了就绑在上一条的格式上。
-            engine.disconnectNodeOutput(node)
-            engine.disconnectNodeOutput(timePitch)
-            engine.connect(node, to: timePitch, format: file.processingFormat)
-            engine.connect(timePitch, to: engine.mainMixerNode, format: file.processingFormat)
-            timePitch.rate = rate
-            timePitch.pitch = 0
-            engine.prepare()
-            try engine.start()
-            node.stop()
-            node.scheduleFile(file, at: nil)
-            node.play()
-            isPlaying = true
-            playingURL = url
-            status = String(format: "播放中（语速 %.2f×，音高不动）", rate)
-            VoiceJournal.line(String(format: "走引擎播 %@：语速 %.2f×｜%@",
-                                     url.lastPathComponent, rate, formatText(url)))
-            watchEngine()
-            return true
-        } catch {
-            VoiceJournal.line("引擎这条路起不来：\(error.localizedDescription)｜退回原速播放")
-            engine.pause()
-            isPlaying = false
-            playingURL = nil
-            return false
-        }
+    private func finishPlayback(_ text: String) {
+        avPlayer.pause()
+        removeObservers()
+        isPlaying = false
+        playingURL = nil
+        status = text
     }
 
-    private func playWithPlayer(_ url: URL) {
-        do {
-            let p = try AVAudioPlayer(contentsOf: url)
-            player = p
-            VoiceJournal.line("准备播 \(url.lastPathComponent)：" + formatText(url))
-            if p.play() {
-                isPlaying = true
-                playingURL = url
-                status = rate == 1.0 ? "播放中"
-                    : String(format: "播放中（引擎没起来，语速 %.2f× 这一趟没生效）", rate)
-                watch(p)
-            } else {
-                isPlaying = false
-                status = "play() 返回 false（详见日志）"
-                VoiceJournal.line("AVAudioPlayer.play() 返回 false")
-            }
-        } catch {
-            isPlaying = false
-            status = "打不开：\(error.localizedDescription)"
-            VoiceJournal.line("AVAudioPlayer 建不出来：\(error.localizedDescription)")
-        }
+    private func removeObservers() {
+        if let o = endObserver { NotificationCenter.default.removeObserver(o) }
+        if let o = failObserver { NotificationCenter.default.removeObserver(o) }
+        endObserver = nil
+        failObserver = nil
     }
 
     func stop() {
-        node.stop()
-        engine.pause()
-        player?.stop()
-        player = nil
+        avPlayer.pause()
+        avPlayer.replaceCurrentItem(with: nil)
+        removeObservers()
         isPlaying = false
         playingURL = nil
     }
@@ -145,7 +121,7 @@ final class PlayController: NSObject, ObservableObject {
             .joined(separator: ",")
     }
 
-    /// AVAudioPlayer 没有 sampleRate 这个成员，真实格式要从文件头读。
+    /// 真实格式要从文件头读。
     private func formatText(_ url: URL) -> String {
         guard let f = try? AVAudioFile(forReading: url) else { return "格式读不出来" }
         let fmt = f.processingFormat
@@ -174,43 +150,6 @@ final class PlayController: NSObject, ObservableObject {
             VoiceJournal.line(String(format: "输出实测 %@ 样本 %d / 峰值 %.4f / rms %.5f%@",
                                      url.lastPathComponent, s.count, peak, rms,
                                      rms < 0.001 ? " ⇒ 这条基本是静音" : ""))
-        }
-    }
-
-    /// 播完自己把状态收回来（引擎那条）。轮询的理由同下面 `watch`：回调在不在主线程没保证。
-    private func watchEngine() {
-        Task { [weak self] in
-            guard let first = self else { return }
-            let mine = first.playingURL
-            while let s = self, s.isPlaying, s.playingURL == mine {
-                try? await Task.sleep(nanoseconds: 100_000_000)
-                if !s.node.isPlaying {
-                    s.isPlaying = false
-                    s.playingURL = nil
-                    s.status = "放完了"
-                    s.engine.pause()
-                    break
-                }
-            }
-        }
-    }
-
-    /// 播完自己把状态收回来（退路那条 `AVAudioPlayer`）。
-    ///
-    /// 没用 AVAudioPlayerDelegate：那个协议的回调到底在不在主线程没有保证，
-    /// 声明成 nonisolated 还是 MainActor 都可能撞上隔离不匹配，编译先过不去。
-    /// 100 ms 轮询一次，代价是状态最多晚 0.1 s 翻转。
-    private func watch(_ p: AVAudioPlayer) {
-        Task { [weak self] in
-            while let s = self, s.player === p, s.isPlaying {
-                try? await Task.sleep(nanoseconds: 100_000_000)
-                if !p.isPlaying {
-                    s.isPlaying = false
-                    s.playingURL = nil
-                    s.status = p.currentTime > 0 ? "放完了" : "播放中途停了"
-                    break
-                }
-            }
         }
     }
 }
