@@ -226,6 +226,21 @@ final class LipPreviewPlayer: ObservableObject {
 
     func playFromStart() async {
         guard player.currentItem != nil else { return }
+        // 录过音后会话可能还停在 .playAndRecord（输出走听筒），或系统默认 .soloAmbient 被静音拨片压住；
+        // 预览要出声就先切 .playback，和 PlayController 那条声音链一致。
+        let session = AVAudioSession.sharedInstance()
+        do {
+            try session.setCategory(.playback, mode: .default)
+            try session.setActive(true)
+            let route = session.currentRoute.outputs
+                .map { "\($0.portName)/\($0.portType.rawValue)" }
+                .joined(separator: ",")
+            VoiceJournal.line("改嘴预览：会话已切 playback；输出路由 " + route)
+        } catch {
+            VoiceJournal.line("改嘴预览：会话切换失败 \(error.localizedDescription)")
+        }
+        player.isMuted = false
+        player.volume = 1.0
         seekDone = false
         player.seek(to: .zero, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
             Task { @MainActor in self?.seekDone = true }
@@ -236,6 +251,8 @@ final class LipPreviewPlayer: ObservableObject {
         }
         player.play()
         isPlaying = true
+        let audioCount = player.currentItem?.asset.tracks(withMediaType: .audio).count ?? 0
+        VoiceJournal.line("改嘴预览：开播（音轨 \(audioCount) 条／静音 \(player.isMuted)／音量 \(String(format: "%.2f", player.volume))）")
     }
 
     func stop() {
