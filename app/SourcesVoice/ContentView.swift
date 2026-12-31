@@ -1880,18 +1880,25 @@ struct ContentView: View {
         lipText.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    private var lipCanStart: Bool {
-        guard videoURL != nil, lipModel.modelURL != nil,
-              models.modelDir != nil, lipSample != nil,
-              !busyAnywhere else { return false }
+    private var lipHasDriver: Bool {
         if lipDriverMode == .audio { return lipAudioURL != nil }
         return !lipTextForRun.isEmpty
+    }
+
+    private var lipCanStart: Bool {
+        guard videoURL != nil, models.modelDir != nil,
+              lipSample != nil, !busyAnywhere else { return false }
+        if lipHasDriver { return lipModel.modelURL != nil }
+        return true
     }
 
     @ViewBuilder
     private var lipSyncSection: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text("给视频改嘴（离线，用样本声音驱动；成片和源视频一样长）").font(.headline)
+            Text("只选样本、不选驱动音频也不填文字时，只对源视频换声（画面不动，只换音轨）。")
+                .font(.caption)
+                .foregroundColor(.secondary)
 
             switch lipModel.state {
             case .checking:
@@ -1967,7 +1974,7 @@ struct ContentView: View {
             }
 
             // ③ 选驱动：音频文件换成样本音色，或文字/文本文件合成样本音色
-            Text("③ 选音频驱动（用样本声音）").font(.subheadline).fontWeight(.semibold)
+            Text("③ 选音频驱动（可不选：只对源视频换声）").font(.subheadline).fontWeight(.semibold)
             Picker("驱动来源", selection: $lipDriverMode) {
                 Text("选音频文件").tag(LipDriverMode.audio)
                 Text("文字 / 文本文件").tag(LipDriverMode.text)
@@ -1999,7 +2006,7 @@ struct ContentView: View {
                         .font(.caption)
                         .foregroundColor(.secondary)
                 } else {
-                    Text("还没选音频：点「选音频文件」挑一段。")
+                    Text("还没选音频：不选音频、也不填文字时，下面按钮只对源视频换声。")
                         .font(.caption)
                         .foregroundColor(.orange)
                 }
@@ -2088,13 +2095,17 @@ struct ContentView: View {
                     Text(String(format: "%d 字 ≈ %.0f 秒驱动音频（用样本声音合成）", n, Double(n) / 4.1))
                         .font(.caption)
                         .foregroundColor(.secondary)
+                } else {
+                    Text("没填文字：下面按钮只对源视频换声（保留画面，把原音轨换成样本音色）。")
+                        .font(.caption)
+                        .foregroundColor(.orange)
                 }
             }
             if !pickNote.isEmpty {
                 Text(pickNote).font(.caption).foregroundColor(.secondary)
             }
 
-            Button(isLipping ? "改嘴中…" : "用样本声音驱动并改嘴") { startLip() }
+            Button(isLipping ? "处理中…" : (lipHasDriver ? "用样本声音驱动并改嘴" : "只对源视频换声")) { startLip() }
                 .buttonStyle(.borderedProminent)
                 .disabled(!lipCanStart)
 
@@ -2168,24 +2179,32 @@ struct ContentView: View {
     }
 
     private func startLip() {
-        guard let video = videoURL, let modelURL = lipModel.modelURL,
-              let sample = lipSample, let modelDir = models.modelDir else { return }
+        guard let video = videoURL, let sample = lipSample,
+              let modelDir = models.modelDir else { return }
+        let voiceOnly = !lipHasDriver
+        let modelURL = lipModel.modelURL
+        if !voiceOnly && modelURL == nil { return }
         let mode = lipDriverMode
         let audio = lipAudioURL
         let text = lipTextForRun
-        guard mode == .audio ? audio != nil : !text.isEmpty else { return }
         isLipping = true
         lipStatus = "准备中…"
         lipNote = ""
         lipOutURL = nil
         lipPreview.unload()
         let rate = speed
-        let driverName = mode == .audio ? (audio?.lastPathComponent ?? "-") : "文字 \(text.count) 字"
-        VoiceJournal.line(String(format: "点「用样本声音驱动并改嘴」源=%@ 样本=「%@」驱动=%@（%@）音高 %+.0f 半音／语速 %.2f×／去男声 %@",
-                                 video.lastPathComponent, sample.info.name, driverName, mode.rawValue,
-                                 semitones, rate, dropMale ? "开" : "关"))
+        if voiceOnly {
+            VoiceJournal.line(String(format: "点「只对源视频换声」源=%@ 样本=「%@」音高 %+.0f 半音／去男声 %@",
+                                     video.lastPathComponent, sample.info.name,
+                                     semitones, dropMale ? "开" : "关"))
+        } else {
+            let driverName = mode == .audio ? (audio?.lastPathComponent ?? "-") : "文字 \(text.count) 字"
+            VoiceJournal.line(String(format: "点「用样本声音驱动并改嘴」源=%@ 样本=「%@」驱动=%@（%@）音高 %+.0f 半音／语速 %.2f×／去男声 %@",
+                                     video.lastPathComponent, sample.info.name, driverName, mode.rawValue,
+                                     semitones, rate, dropMale ? "开" : "关"))
+        }
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
-        let output = docs.appendingPathComponent("video_lip_\(Int(Date().timeIntervalSince1970)).mp4")
+        let output = docs.appendingPathComponent("\(voiceOnly ? "video_voice" : "video_lip")_\(Int(Date().timeIntervalSince1970)).mp4")
         let t0 = Date()
 
         Task.detached(priority: .userInitiated) {
@@ -2196,62 +2215,90 @@ struct ContentView: View {
             defer { for u in temps { try? fm.removeItem(at: u) } }
             do {
                 let eng = VoiceEngine(modelDir: modelDir)
-                let drive: URL
-                if mode == .audio, let src = audio {
-                    let out = tmp.appendingPathComponent("lip_drive_\(stamp).wav")
-                    temps.append(out)
-                    DispatchQueue.main.async { lipStatus = "换声：把驱动音频换成样本音色…" }
-                    try await eng.convert(inputWav: src, sample: sample, refWav: nil,
-                                          outputWav: out,
-                                          pitchCents: semitones * 100.0,
-                                          rate: rate,
-                                          dropMale: dropMale,
-                                          onStage: { txt in
+                if voiceOnly {
+                    DispatchQueue.main.async { lipStatus = "只换声：把源视频音轨换成样本音色…" }
+                    let r = try await eng.processVideo(inputVideo: video, sample: sample, refWav: nil,
+                                                       outputVideo: output,
+                                                       pitchCents: semitones * 100.0,
+                                                       dropMale: dropMale,
+                                                       onStage: { txt in
                         DispatchQueue.main.async { lipStatus = "换声：" + txt }
                     })
-                    drive = out
+                    let wall = Date().timeIntervalSince(t0)
+                    await MainActor.run {
+                        lipOutURL = r.outURL
+                        isLipping = false
+                        history = FileHistory.scan()
+                        Task { await lipPreview.load(r.outURL) }
+                        lipNote = String(format: "只换声：音轨 %.2f s → 链子 %.2f s → 对齐 %.2f s（倍率 %.5f）｜成片 %@：画面 %d 块＋音频 %d 块／%.1f MB｜墙钟 %.0f s",
+                                         r.sourceSeconds, r.convertedSeconds, r.fitSeconds, r.fitRate,
+                                         r.mux.cfgName, r.mux.frames, r.mux.audioBlocks,
+                                         Double(r.mux.bytes) / 1_048_576, wall)
+                        lipStatus = "只换声完成（\(r.mux.cfgName)）"
+                        VoiceJournal.line("视频只换声界面收尾：\(lipNote)")
+                    }
                 } else {
-                    let out = tmp.appendingPathComponent("lip_text_\(stamp).wav")
-                    let raw = tmp.appendingPathComponent("lip_text_raw_\(stamp).wav")
-                    temps.append(contentsOf: [out, raw])
-                    DispatchQueue.main.async { lipStatus = "合成：文字 → 样本音色…" }
-                    _ = try await eng.readNovel(text: text, sample: sample, refWav: nil,
-                                                outputWav: out, rawTTSWav: raw,
-                                                pitchCents: semitones * 100.0,
-                                                rate: rate,
-                                                voiceID: voiceID.isEmpty ? nil : voiceID,
-                                                onStage: { txt in
-                        DispatchQueue.main.async { lipStatus = "合成：" + txt }
-                    })
-                    drive = out
-                }
+                    guard let modelURL = modelURL else {
+                        throw ChainError.input("嘴唇模型还没下好")
+                    }
+                    let drive: URL
+                    if mode == .audio, let src = audio {
+                        let out = tmp.appendingPathComponent("lip_drive_\(stamp).wav")
+                        temps.append(out)
+                        DispatchQueue.main.async { lipStatus = "换声：把驱动音频换成样本音色…" }
+                        try await eng.convert(inputWav: src, sample: sample, refWav: nil,
+                                              outputWav: out,
+                                              pitchCents: semitones * 100.0,
+                                              rate: rate,
+                                              dropMale: dropMale,
+                                              onStage: { txt in
+                            DispatchQueue.main.async { lipStatus = "换声：" + txt }
+                        })
+                        drive = out
+                    } else {
+                        let out = tmp.appendingPathComponent("lip_text_\(stamp).wav")
+                        let raw = tmp.appendingPathComponent("lip_text_raw_\(stamp).wav")
+                        temps.append(contentsOf: [out, raw])
+                        DispatchQueue.main.async { lipStatus = "合成：文字 → 样本音色…" }
+                        _ = try await eng.readNovel(text: text, sample: sample, refWav: nil,
+                                                    outputWav: out, rawTTSWav: raw,
+                                                    pitchCents: semitones * 100.0,
+                                                    rate: rate,
+                                                    voiceID: voiceID.isEmpty ? nil : voiceID,
+                                                    onStage: { txt in
+                            DispatchQueue.main.async { lipStatus = "合成：" + txt }
+                        })
+                        drive = out
+                    }
 
-                let r = try LipSync.run(video: video, drivingAudio: drive, modelURL: modelURL,
-                                        output: output, onStage: { txt in
-                    DispatchQueue.main.async { lipStatus = "改嘴：" + txt }
-                })
-                let wall = Date().timeIntervalSince(t0)
-                await MainActor.run {
-                    lipOutURL = r.outURL
-                    isLipping = false
-                    history = FileHistory.scan()
-                    Task { await lipPreview.load(r.outURL) }
-                    lipNote = String(format: "改完：源视频 %.2f s → 成片画面 %.2f s／容器 %.2f s（差 %+.2f s）｜%d 帧（改嘴 %d／漏检 %d）｜驱动 %.2f s → 合轨音轨 %.2f s｜%@｜%.1f MB｜墙钟 %.0f s",
-                                     r.sourceVideoSecs, r.outVideoSecs, r.outContainerSecs,
-                                     r.outVideoSecs - r.sourceVideoSecs,
-                                     r.frames, r.edited, r.faceMisses,
-                                     r.drivingSecs, r.fittedAudioSecs,
-                                     r.muxCfg, Double(r.bytes) / 1_048_576, wall)
-                    lipStatus = "改嘴完成（\(r.muxCfg)）"
-                    VoiceJournal.line("改嘴界面收尾：\(lipNote)")
+                    let r = try LipSync.run(video: video, drivingAudio: drive, modelURL: modelURL,
+                                            output: output, onStage: { txt in
+                        DispatchQueue.main.async { lipStatus = "改嘴：" + txt }
+                    })
+                    let wall = Date().timeIntervalSince(t0)
+                    await MainActor.run {
+                        lipOutURL = r.outURL
+                        isLipping = false
+                        history = FileHistory.scan()
+                        Task { await lipPreview.load(r.outURL) }
+                        lipNote = String(format: "改完：源视频 %.2f s → 成片画面 %.2f s／容器 %.2f s（差 %+.2f s）｜%d 帧（改嘴 %d／漏检 %d）｜驱动 %.2f s → 合轨音轨 %.2f s｜%@｜%.1f MB｜墙钟 %.0f s",
+                                         r.sourceVideoSecs, r.outVideoSecs, r.outContainerSecs,
+                                         r.outVideoSecs - r.sourceVideoSecs,
+                                         r.frames, r.edited, r.faceMisses,
+                                         r.drivingSecs, r.fittedAudioSecs,
+                                         r.muxCfg, Double(r.bytes) / 1_048_576, wall)
+                        lipStatus = "改嘴完成（\(r.muxCfg)）"
+                        VoiceJournal.line("改嘴界面收尾：\(lipNote)")
+                    }
                 }
             } catch {
                 await MainActor.run {
                     isLipping = false
                     lipStatus = "失败：\(error.localizedDescription)"
-                    lipNote = "没改成，原因在上面那一行。中间文件会自动清掉。"
+                    lipNote = voiceOnly ? "没换成，原因在上面那一行。中间文件会自动清掉。"
+                                        : "没改成，原因在上面那一行。中间文件会自动清掉。"
                     history = FileHistory.scan()
-                    VoiceJournal.line("改嘴失败：\(error.localizedDescription)")
+                    VoiceJournal.line((voiceOnly ? "视频只换声失败：" : "改嘴失败：") + error.localizedDescription)
                 }
             }
         }
