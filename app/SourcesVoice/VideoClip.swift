@@ -259,6 +259,8 @@ enum VideoClip {
         }
         let vin = AVAssetWriterInput(mediaType: .video, outputSettings: nil, sourceFormatHint: hint)
         vin.expectsMediaDataInRealTime = false
+        // 透传只搬压缩块，不搬源轨的显示方向；不带上这一项，竖拍源片的成片会横过来。
+        vin.transform = vt.preferredTransform
         guard writer.canAdd(vin) else {
             try? fm.removeItem(at: out)
             throw ChainError.input("canAdd 为假［\(cfg.name)］：这条画面码流（\(fourcc(hint))）本机 muxer 不收"

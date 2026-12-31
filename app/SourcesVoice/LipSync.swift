@@ -181,6 +181,13 @@ enum LipSync {
             }
 
             let outProbe = VideoClip.probe(chosenOut)
+            if let ot = AVURLAsset(url: chosenOut).tracks(withMediaType: .video).first {
+                let t = ot.preferredTransform
+                VoiceJournal.line(String(format: "改嘴成片方向：%d×%d／a=%.4f b=%.4f c=%.4f d=%.4f",
+                                         Int(ot.naturalSize.width.rounded()),
+                                         Int(ot.naturalSize.height.rounded()),
+                                         Double(t.a), Double(t.b), Double(t.c), Double(t.d)))
+            }
             let bytes = ((try? fm.attributesOfItem(atPath: chosenOut.path))?[.size] as? NSNumber)?.int64Value ?? 0
             let wall = Date().timeIntervalSince(t0)
             let res = Result(outURL: chosenOut,
@@ -233,11 +240,10 @@ enum LipSync {
 
     private static func rotationMode(_ t: CGAffineTransform) -> VideoRotation? {
         let a = t.a, b = t.b, c = t.c, d = t.d
-        // 相册导出有时会在方向矩阵里带上统一缩放，先把两列各自归一化再认方向。
+        // 相册导出有时会在方向矩阵里带上缩放，两列各自归一化后按方向认。
         let k1 = sqrt(a * a + b * b), k2 = sqrt(c * c + d * d)
-        guard k1 > 1e-6, k2 > 1e-6, abs(k1 - k2) <= 0.02 * max(k1, k2) else { return nil }
-        let k = (k1 + k2) / 2
-        let na = a / k, nb = b / k, nc = c / k, nd = d / k
+        guard k1 > 1e-6, k2 > 1e-6 else { return nil }
+        let na = a / k1, nb = b / k1, nc = c / k2, nd = d / k2
         let eps: CGFloat = 0.02
         func near(_ x: CGFloat, _ v: CGFloat) -> Bool { abs(x - v) <= eps }
         if near(na, 1) && near(nb, 0) && near(nc, 0) && near(nd, 1) { return .none }
