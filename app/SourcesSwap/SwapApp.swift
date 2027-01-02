@@ -1009,9 +1009,12 @@ struct SwapContentView: View {
 }
 
 /// 全屏横屏那一档：看的还是引擎往 SwapPreviewMirror 上递的那一格画面（两处同一份，不另开一趟预览），
-/// 摆法：整幅左右眼等比撑到上下到底（多出来的宽度往屏幕左右外面去），点一下才出控制条，4 秒没动静自己收回去（预览停着不收），
-/// 条里 停／开＋进度＋「缩放／一起移／间距／鱼眼」四条滑杆，四个数各存各的键、下次进来照用。
-/// 左右眼是引擎那一趟在递图前展好的（见 SwapPreview.publish／SwapSbs），这一页只管摆和调。
+/// 摆法：VR 那一样把整幅左右眼等比撑到上下到底（多出来的宽度往屏幕左右外面去），普通播放那一样单眼整幅看全（fit，不裁），
+/// 点一下才出控制条，4 秒没动静自己收回去（预览停着不收），
+/// 条里 停／开＋进度＋「VR 左右眼／普通播放」那颗开关＋「缩放／一起移／间距／鱼眼」四条滑杆（后三条只在 VR 下露），
+/// 五个数各存各的键、下次进来照用。
+/// 左右眼是引擎那一趟在递图前展好的（见 SwapPreview.publish／SwapSbs），这一页只管摆和调；
+/// 开关按下去只是把那份配置换成 nil，下一格就换样子——不停预览、不重开 reader。
 /// 声音不在这里——在引擎那一趟里，跟着它自己那把「素材 1 s ≈ 墙钟 1 s」的钟走。
 struct SwapPreviewFull: View {
     @ObservedObject var pv: SwapPreviewMirror
@@ -1027,6 +1030,8 @@ struct SwapPreviewFull: View {
     @AppStorage(SwapSbs.fishKey) private var fishPct = SwapSbs.fishDefault
     /// 等比缩放这一条只挪显示倍率，不叫引擎重算，所以直接绑到存着的数上：拖着就跟着变
     @AppStorage(SwapSbs.zoomKey) private var zoom = SwapSbs.zoomDefault
+    /// 全屏这一档到底塞不塞眼镜：true＝VR 左右眼（引擎把每格展成两倍宽），false＝普通播放（单眼、整幅看全）
+    @AppStorage(SwapSbs.vrKey) private var vr = true
     /// 手拖着过程中的显示值：松手才落到上面三条键并送进引擎——每改一个数每一格都要重采一遍
     @State private var dShift = 0.0
     @State private var dGap = 0.0
@@ -1040,14 +1045,15 @@ struct SwapPreviewFull: View {
             ZStack {
                 Color.black
                 if let im = pv.img {
-                    // 默认等比撑到上下到底（不保比例地拉满会留一大圈形变，这里换成 fill＋裁）：
+                    // VR 那一档默认等比撑到上下到底（不保比例地拉满会留一大圈形变，这里换成 fill＋裁）：
                     // 整幅左右眼按同一倍率撑到屏高，多出来的宽度往屏幕左右外面去——中缝在屏心，
                     // 所以两只眼各被裁掉外侧那一条，「一起移」可以把想看的那一条再挪进来。
+                    // 普通播放反过来：单眼那一幅整幅看全（fit，宁可留黑边也不裁人头）。
                     // 缩放只动这一层的显示倍率（不动引擎那一趟的重采样），所以拖着就跟着变，不用松手。
                     GeometryReader { geo in
                         Image(uiImage: im)
                             .resizable()
-                            .aspectRatio(contentMode: .fill)
+                            .aspectRatio(contentMode: vr ? .fill : .fit)
                             .frame(width: geo.size.width, height: geo.size.height)
                             .scaleEffect(CGFloat(zoom))
                             .clipped()
@@ -1102,6 +1108,9 @@ struct SwapPreviewFull: View {
                     .font(.caption2).monospacedDigit()
             }
             HStack(spacing: 8) {
+                // 这一颗是「塞眼镜还是手持看」的总开关：切完引擎下一格就换（每格读一次 sbs），不用重开预览
+                Button(vr ? "VR 左右眼" : "普通播放") { flip() }
+                    .buttonStyle(.borderedProminent)
                 Slider(value: $zoom, in: SwapSbs.zoomMin ... SwapSbs.zoomMax) { editing in
                     if !editing { SwapJournal.line("实时 缩放 \(tZoom(zoom))") }
                     armHide()
@@ -1109,40 +1118,45 @@ struct SwapPreviewFull: View {
                 .tint(.blue)
                 Text(tZoom(zoom)).font(.caption).monospacedDigit().frame(width: 104, alignment: .leading)
             }
-            HStack(spacing: 8) {
-                Slider(value: $dShift, in: -SwapSbs.shiftRange ... SwapSbs.shiftRange) { editing in
-                    if !editing {
-                        shiftPct = dShift
-                        push("实时 一起移 \(String(format: "%+.1f%%", dShift * 100))")
+            // 下面三条只管左右眼怎么摆，普通播放这一档它们一个像素都不改 ⇒ 关掉就整条收起
+            if vr {
+                HStack(spacing: 8) {
+                    Slider(value: $dShift, in: -SwapSbs.shiftRange ... SwapSbs.shiftRange) { editing in
+                        if !editing {
+                            shiftPct = dShift
+                            push("实时 一起移 \(String(format: "%+.1f%%", dShift * 100))")
+                        }
                     }
+                    .tint(.orange)
+                    Text(tShift(dShift)).font(.caption).monospacedDigit().frame(width: 104, alignment: .leading)
                 }
-                .tint(.orange)
-                Text(tShift(dShift)).font(.caption).monospacedDigit().frame(width: 104, alignment: .leading)
-            }
-            HStack(spacing: 8) {
-                Slider(value: $dGap, in: -SwapSbs.gapRange ... SwapSbs.gapRange) { editing in
-                    if !editing {
-                        gapPct = dGap
-                        push("实时 间距 \(String(format: "%+.1f%%", dGap * 100))")
+                HStack(spacing: 8) {
+                    Slider(value: $dGap, in: -SwapSbs.gapRange ... SwapSbs.gapRange) { editing in
+                        if !editing {
+                            gapPct = dGap
+                            push("实时 间距 \(String(format: "%+.1f%%", dGap * 100))")
+                        }
                     }
+                    .tint(.purple)
+                    Text(tGap(dGap)).font(.caption).monospacedDigit().frame(width: 104, alignment: .leading)
                 }
-                .tint(.purple)
-                Text(tGap(dGap)).font(.caption).monospacedDigit().frame(width: 104, alignment: .leading)
-            }
-            HStack(spacing: 8) {
-                Slider(value: $dFish, in: 0 ... SwapSbs.fishMax) { editing in
-                    if !editing {
-                        fishPct = dFish
-                        push("实时 鱼眼 \(String(format: "%.0f%%", dFish * 100))")
+                HStack(spacing: 8) {
+                    Slider(value: $dFish, in: 0 ... SwapSbs.fishMax) { editing in
+                        if !editing {
+                            fishPct = dFish
+                            push("实时 鱼眼 \(String(format: "%.0f%%", dFish * 100))")
+                        }
                     }
+                    .tint(.teal)
+                    Text(tFish(dFish)).font(.caption).monospacedDigit().frame(width: 104, alignment: .leading)
                 }
-                .tint(.teal)
-                Text(tFish(dFish)).font(.caption).monospacedDigit().frame(width: 104, alignment: .leading)
             }
             if !pv.person.isEmpty {
                 Text("这一趟目标表：\(pv.person)").font(.caption2).foregroundColor(.gray)
             }
-            Text("第一条拖进度｜第二条「缩放」＝整幅左右眼等比推远拉近（100%＝刚好撑到上下到底，多出来的宽度在屏幕左右外面；往小＝连上下黑边一起露出来、两只眼外侧看全；往大＝只看中间那块。这一条拖着就跟着变）｜第三条「一起移」＝两张图同方向挪，对准两只镜片中心｜第四条「间距」＝把两张图互相推远或拉近，图本身大小不变（＋ 拉开、中缝出黑边；− 靠近、外侧各裁一条）｜第五条「鱼眼」＝把每只眼那半幅按镜片的桶形弯一遍：画面外圈挤向中心，直边的中段就往外弓，黑只落在画框外，源图一个像素都不裁（拉到 0＝不弯＝手持直看；顶格黑边最厚）｜后四条松手才落地，这些都存下来下次照用")
+            Text(vr
+                 ? "第一条拖进度｜那颗「VR 左右眼」切到普通播放＝单眼整幅看全（不裁），下面三条跟着收起｜第二条「缩放」＝整幅左右眼等比推远拉近（100%＝刚好撑到上下到底，多出来的宽度在屏幕左右外面；往小＝连上下黑边一起露出来、两只眼外侧看全；往大＝只看中间那块。这一条拖着就跟着变）｜第三条「一起移」＝两张图同方向挪，对准两只镜片中心｜第四条「间距」＝把两张图互相推远或拉近，图本身大小不变（＋ 拉开、中缝出黑边；− 靠近、外侧各裁一条）｜第五条「鱼眼」＝把每只眼那半幅按镜片的桶形弯一遍：画面外圈挤向中心，直边的中段就往外弓，黑只落在画框外，源图一个像素都不裁（拉到 0＝不弯＝手持直看；顶格黑边最厚）｜后四条松手才落地，这些都存下来下次照用"
+                 : "第一条拖进度｜那颗「普通播放」切回 VR 左右眼＝画面展成两倍宽塞眼镜｜「缩放」＝单眼画面等比推远拉近（100%＝撑到屏高；往小＝连黑边一起露出来看全；往大＝只看中间那块。这一条拖着就跟着变）｜这些都存下来下次照用")
                 .font(.system(size: 10)).foregroundColor(.white.opacity(0.6))
         }
         .padding(10)
@@ -1165,10 +1179,20 @@ struct SwapPreviewFull: View {
         }
     }
 
-    /// 三个数送进引擎那一趟（引擎每格读一次），顺带把这一句记进流水
+    /// 三个数送进引擎那一趟（引擎每格读一次），顺带把这一句记进流水。
+    /// 普通播放那一档递 nil＝引擎不展左右眼，直接把单眼那一格交出去（见 SwapPreview.publish）
     private func push(_ log: String?) {
-        SwapContentView.engine.setStereo(SwapSbs.Cfg(shiftPct: shiftPct, gapPct: gapPct, fishPct: fishPct))
-        if let log = log { SwapJournal.line("\(log)｜左右眼 间距 \(String(format: "%+.1f%%", gapPct * 100))｜\(tFish(fishPct))") }
+        SwapContentView.engine.setStereo(vr ? SwapSbs.Cfg(shiftPct: shiftPct, gapPct: gapPct, fishPct: fishPct) : nil)
+        guard let log = log else { return }
+        let tail = vr ? "左右眼 间距 \(String(format: "%+.1f%%", gapPct * 100))｜\(tFish(fishPct))" : "普通播放 单眼整幅（不展宽、不裁）"
+        SwapJournal.line("\(log)｜\(tail)")
+    }
+
+    /// VR／普通之间切一把。引擎那一格读一次 sbs，所以切完下一格就是另一个样子，不用停预览重来
+    private func flip() {
+        vr.toggle()
+        push(vr ? "实时 切到 VR 左右眼" : "实时 切到普通播放")
+        armHide()
     }
 
     /// 到底那一格要说人话：它不是「弯得小一点」，是完全不弯

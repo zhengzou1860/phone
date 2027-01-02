@@ -23,6 +23,7 @@ enum SwapSbs {
 
     /// 全屏那一档的等比缩放（只动显示、不重算画面）：1＝整幅左右眼等比撑到上下到底（默认），
     /// 往小＝连上下黑边一起退出来，两只眼外侧那两条也看全；往大＝只把中间那块放大。
+    /// 普通播放那一档也用这一条（那时候它是单眼画面的倍率），所以它不归 VR 开关管。
     static let zoomMin: Double = 0.4
     static let zoomMax: Double = 2.0
     static let zoomDefault: Double = 1.0
@@ -32,6 +33,9 @@ enum SwapSbs {
     static let gapKey = "swap.sbs.gap"
     static let fishKey = "swap.sbs.fish"
     static let zoomKey = "swap.sbs.zoom"
+    /// 全屏那一档到底展不展左右眼：true＝VR（塞眼镜），false＝普通播放（单眼、整幅看全）。
+    /// 这一条存下来：手里是 VR 头显的人每次进来都要它，手里是手机的人每次都要关，谁也不该每回点一下
+    static let vrKey = "swap.sbs.vr"
 
     struct Cfg {
         var shiftPct: Double
