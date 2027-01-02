@@ -85,6 +85,9 @@ final class SwapPreview {
     /// 预览的那一条声音：素材副本里的音轨交给 AVPlayer 只放音频（不吃 mp4 里的 lpcm 那档见 audioStart），
     /// 画面这条钟慢下来就由它等一等
     private var audio: AVPlayer?
+    /// ②那一条是从链接边下边读来的才有值（nil＝本地副本，读到尾就是片尾）。
+    /// 它只回答一件事：这份文件的末尾此刻是真的末尾，还是字节还没到。
+    private var stream: SwapStore.Streamer?
 
     private struct PTrack {
         var id: Int
@@ -105,7 +108,8 @@ final class SwapPreview {
 
     /// 起一趟预览。返回 ""＝已经开跑；否则是当场拒绝的理由。
     /// 目标表就是这一刻定下来的，一整趟不换：要改是「停预览」→改表→再「开始预览」。
-    func start(video: URL, members: [SwapCastMember], cfg newCfg: Cfg) -> String {
+    func start(video: URL, members: [SwapCastMember], cfg newCfg: Cfg,
+               stream newStream: SwapStore.Streamer? = nil) -> String {
         lock.lock()
         if busy { lock.unlock(); return "预览正跑着，先点「停预览」" }
         guard FileManager.default.fileExists(atPath: video.path) else {
@@ -128,6 +132,7 @@ final class SwapPreview {
             }
         }
         cfg = newCfg
+        stream = newStream
         stopping = false
         seekTo = nil
         pendingCast = members
@@ -139,8 +144,19 @@ final class SwapPreview {
 
     func stop() { lock.lock(); stopping = true; lock.unlock() }
 
-    /// 拖滑杆：重开 reader 跳到那一秒（预览不缓存画面，拖回去就是把那一秒重算一遍）
-    func seek(_ sec: Double) { lock.lock(); seekTo = max(0, sec); lock.unlock() }
+    /// 拖滑杆：重开 reader 跳到那一秒（预览不缓存画面，拖回去就是把那一秒重算一遍）。
+    /// 边下边读那一条多夹一刀：拖到字节还没到的那一秒，reader 只看得到盘上那一段、会起不来，
+    /// 所以夹到「已下到的比例 × 时长」再留 2 %（拖过头就是弹回这一秒）。
+    /// 对面不报 Content-Length 时 frac 是 -1，夹不住——那种链接拖过头靠 pass 里重开那一跳接回来。
+    func seek(_ sec: Double) {
+        lock.lock()
+        var s = max(0, sec)
+        if let st = stream, st.growing, st.frac > 0 {
+            s = min(s, max(0, duration * st.frac * 0.98))
+        }
+        seekTo = s
+        lock.unlock()
+    }
 
     /// 全屏那一档要不要左右眼：nil＝单眼（小窗预览一直是）。滑杆松手时把三个数换进来，
     /// 拖着不许连续发——每一格都要重算一遍 0.46 Mpx 的重采样（VR3D 那边也是松手才落地）。
@@ -203,10 +219,65 @@ final class SwapPreview {
         case .seek: tail = ""
         }
         if !tail.isEmpty { say(tail) }
+        // 链接还没下完就把这一趟收了（点停／走到我们认的末尾）：掐掉，别让下载在后台白跑。
+        // 临时件留在盘上——重开预览还能接着用，旧那批由界面那条清扫一起还。
+        if let st = stream {
+            if st.growing {
+                st.cancel()
+                say("预览 收尾：这条链接没下完就停了 \(st.line())｜临时件留在 \(st.dst.lastPathComponent)")
+            } else if !st.note.isEmpty {
+                say("预览 收尾：\(st.note)｜\(st.line())｜临时件留在 \(st.dst.lastPathComponent)")
+            }
+            lock.lock(); stream = nil; lock.unlock()
+        }
         let txt = rep.joined(separator: "\n")
         let d = duration
         DispatchQueue.main.async { [weak self] in
             self?.onFinish?(tail.isEmpty ? txt : tail + "\n" + txt, d)
+        }
+    }
+
+    /// 等这份还在长的临时件「读得出轨道」。返回 false＝等崩了，原因已经写进流水。
+    /// 判据就是 SwapSource 自己要的那一样东西：视频轨在不在。轨道一出来，尺寸／时长／变换跟着就有。
+    ///
+    /// 两种收尾差很远，得分开说：faststart（索引在头）一两秒就过；索引压在文件尾的那种
+    /// mp4 要等整份下完才读得出轨道，这不算失败，只是白等——过了 6 s 就把这句话递出去，
+    /// 不然界面上只看得到「没反应」。
+    private func waitReadable(_ st: SwapStore.Streamer, _ video: URL) -> Bool {
+        let t0 = seconds()
+        var lastSay = -10.0
+        while true {
+            if pollStop() { say("预览 等轨道时点了停预览"); return false }
+            if !AVURLAsset(url: video).tracks(withMediaType: .video).isEmpty {
+                say("预览 这条链接读得出轨道了 \(st.line())｜等了 \(String(format: "%.1f", seconds() - t0)) s")
+                return true
+            }
+            if !st.growing {
+                say("预览 这条链接读不出轨道｜\(st.line())｜\(st.note.isEmpty ? "字节到齐了还不是片子（多半贴成了网页或别的格式）" : st.note)")
+                return false
+            }
+            let waited = seconds() - t0
+            if waited > 600 { say("预览 等这条链接等了 \(Int(waited)) s 还没轨道，不等了"); return false }
+            if seconds() - lastSay > 4 {
+                lastSay = seconds()
+                let hint = waited > 6
+                    ? "｜过了 6 s 还没轨道：这条多半把索引压在文件尾（非 faststart），得等整份下完才读得出" : ""
+                say("预览 等这条链接读出轨道 已等 \(String(format: "%.0f", waited)) s \(st.line())\(hint)")
+            }
+            Thread.sleep(forTimeInterval: 0.5)
+        }
+    }
+
+    /// 取下一格。本地副本＝拿不到就是到尾了；边下边读那份还在长时，空一格多半只是字节没到，
+    /// 等 3 s 再试（比看门狗短一档：真断了由 close 把 growing 落下来，这里不会白等）
+    private func pull(_ vOut: AVAssetReaderVideoCompositionOutput) -> CMSampleBuffer? {
+        guard let st = stream, st.growing else { return vOut.copyNextSampleBuffer() }
+        let until = seconds() + 3.0
+        while true {
+            if let sb = vOut.copyNextSampleBuffer() { return sb }
+            if !st.growing { return nil }
+            if seconds() > until { return nil }
+            Thread.sleep(forTimeInterval: 0.2)
         }
     }
 
@@ -225,6 +296,9 @@ final class SwapPreview {
             usedMember = -1
         }
         guard let engine = engine else { return .stop }
+        // 贴链接那一条：这份文件还在长。先等它「读得出轨道」，再交给 SwapSource——
+        // 那边是同步读 tracks 的，轨道没到就只会回一句「没有视频轨」，那句在这儿看得见原因
+        if let st = stream, !waitReadable(st, video) { return .stop }
         guard let src = SwapSource(url: video, longEdge: c.longEdge, onLine: { self.say($0) }) else {
             say("预览 这条片子读不出（见上面几行）")
             return .stop
@@ -292,6 +366,9 @@ final class SwapPreview {
         let wall0 = seconds()
         var lastPub = fromSec
         var outcome = Outcome.ended
+        /// 边下边读时「读到过尾」重开 reader 接回去的次数：一次打嗝一跳，20 次够跨过十几秒的断流，
+        /// 再多就是这条链接真的不行了，别在重开里绕圈
+        var resumes = 0
 
         while true {
             var done = false
@@ -301,9 +378,31 @@ final class SwapPreview {
                 if let s = pollSeek() { outcome = .seek(s); done = true; return }
 
                 let td = ns()
-                guard let sb = vOut.copyNextSampleBuffer() else { outcome = .ended; done = true; return }
+                guard let sb = pull(vOut) else {
+                    // 字节还在长却拿不到帧＝reader 自己先撞过一回报「到尾」，它把那次 EOF 记在心里了，
+                    // 光等不会活过来：重开一趟从这一秒接上。本地副本（stream 为 nil）不走这一条，照旧收尾。
+                    if let st = stream, st.growing, resumes < 20 {
+                        resumes += 1
+                        say("预览 这条链接读到过尾 \(st.line())⇒ 重开 reader 从 "
+                            + String(format: "%.2f", lastSec) + " s 接上（第 \(resumes) 次）")
+                        outcome = .seek(lastSec + 0.05)
+                        done = true
+                        return
+                    }
+                    outcome = .ended
+                    done = true
+                    return
+                }
                 defer { CMSampleBufferInvalidate(sb) }
                 guard reader.status == .reading, let pb = CMSampleBufferGetImageBuffer(sb) else {
+                    if let st = stream, st.growing, reader.status != .reading, resumes < 20 {
+                        resumes += 1
+                        say("预览 reader 断了（\(reader.error?.localizedDescription ?? "-")）而字节还在长 "
+                            + st.line() + "⇒ 重开接上（第 \(resumes) 次）")
+                        outcome = .seek(lastSec + 0.05)
+                        done = true
+                        return
+                    }
                     outcome = .ended
                     done = true
                     return

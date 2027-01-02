@@ -311,6 +311,190 @@ enum SwapStore {
         }
     }
 
+    /// 贴一条链接、边下边看用的「那份还在长的文件」。
+    ///
+    /// 为什么不用上面 Grabber 那套 downloadTask：它写的是系统自己的私有临时件，
+    /// didFinishDownloadingTo 之前连路径都拿不到手，而这里要的就是「头几 MB 落盘了就能开读」。
+    /// 所以走 dataTask，字节一到就往自己那条路径后面 append（FileHandle 不落 stdio 缓冲，
+    /// 写进去的大小立刻能被 AVAssetReader 看见，这一点是整条边下边读的地基）。
+    ///
+    /// 代价：不断点续传、不校验哈希。贴的是一条外面的片子，错了顶多播不出来，
+    /// 不像模型那份错了会静默换错人——Grabber 那道 sha256 闸门在这儿没必要。
+    final class Streamer: NSObject, URLSessionDataDelegate {
+        let dst: URL
+        private let lock = NSLock()
+        private var fh: FileHandle?
+        private var task: URLSessionTask?
+        /// 这条流自己的 session：不留着它，换一条链接时那条连接和 delegate 就一直挂在内存里
+        private var session: URLSession?
+        private var lastAt: UInt64 = DispatchTime.now().uptimeNanoseconds
+        private var w: Int64 = 0
+        private var t: Int64 = -1
+        private var closed = false
+        /// 只有「没成」才写它；顺利下完是空的。引擎收尾靠这一条分清是哪一种
+        private(set) var note = ""
+        /// 对面报的 Content-Type：贴成网页链接时靠这一行当场说清（text/html 就是不是直链）
+        private(set) var ctype = "-"
+
+        /// 这么久没有新字节就掐掉。Grabber 那 45 s 是给几百 MB 的模型定的；
+        /// 预览每一格都在等帧，这里到 25 s 已经够看出「这条链接此刻不动了」
+        static let stallSec: Double = 25
+
+        init(to dst: URL) { self.dst = dst }
+
+        /// 还在下＝还没收尾（下完、失败、取消都算收尾）。读到空帧时靠这一条分
+        /// 「片尾」还是「字节还没到」，那条判断在 SwapPreview.pull
+        var growing: Bool { lock.lock(); defer { lock.unlock() }; return !closed }
+        var written: Int64 { lock.lock(); defer { lock.unlock() }; return w }
+        var total: Int64 { lock.lock(); defer { lock.unlock() }; return t }
+
+        /// 已到比例。对面不报 Content-Length 就回 -1：拖滑杆那条宁可不夹，
+        /// 也别把能拖的地方钉死在 0 s
+        var frac: Double {
+            lock.lock()
+            let (ww, tt) = (w, t)
+            lock.unlock()
+            return tt > 0 ? Double(ww) / Double(tt) : -1
+        }
+
+        /// 进度那一句，界面和流水共用同一份数
+        func line() -> String {
+            let mb = Double(written) / 1_048_576
+            let tt = total
+            var s = String(format: "已到 %.1f MB", mb)
+            if tt > 0 {
+                s += String(format: "/%.1f MB（%.0f%%）", Double(tt) / 1_048_576, max(0, frac) * 100)
+            }
+            return s + (growing ? "｜还在下" : "｜已收尾")
+        }
+
+        /// 起流。返回 ""＝已经跑起来；否则是没起来的理由（一个字节都没写）
+        func start(_ url: URL, timeout: TimeInterval = 900) -> String {
+            _ = FileManager.default.createFile(atPath: dst.path, contents: nil, attributes: nil)
+            guard let h = try? FileHandle(forWritingTo: dst) else {
+                return "临时件写不开：\(dst.lastPathComponent)"
+            }
+            let conf = URLSessionConfiguration.default
+            conf.timeoutIntervalForRequest = 30
+            conf.timeoutIntervalForResource = timeout
+            conf.requestCachePolicy = .reloadIgnoringLocalCacheData
+            lock.lock()
+            fh = h
+            lastAt = DispatchTime.now().uptimeNanoseconds
+            lock.unlock()
+            let session = URLSession(configuration: conf, delegate: self, delegateQueue: nil)
+            let tk = session.dataTask(with: url)
+            lock.lock(); task = tk; self.session = session; lock.unlock()
+            tk.resume()
+            // 看门狗：卡住的链接掐掉，别让预览在一棵树上吊死（和 Grabber 一套写法，间隔短一档）
+            DispatchQueue.global().async { [weak self] in
+                while let s = self {
+                    s.lock.lock()
+                    let fin = s.closed
+                    let idle = Double(DispatchTime.now().uptimeNanoseconds - s.lastAt) / 1e9
+                    s.lock.unlock()
+                    if fin { return }
+                    if idle > Streamer.stallSec {
+                        s.close("这条链接卡住了：\(Int(idle)) s 没有新字节")
+                        return
+                    }
+                    Thread.sleep(forTimeInterval: 1)
+                }
+            }
+            return ""
+        }
+
+        /// 用户停预览／换一条链接时掐掉。临时件留在盘上（老那批 swap_video_* 由界面那条清扫一起还）
+        func cancel() {
+            close("这条链接的下载停了")
+        }
+
+        /// 收尾：句柄必须关掉——不关的话读的那一头看见的末尾一直悬在半格上。
+        /// closed 一置，SwapPreview 就知道「再读到空＝真片尾」
+        private func close(_ why: String? = nil) {
+            lock.lock()
+            if closed { lock.unlock(); return }
+            closed = true
+            if let why, note.isEmpty { note = why }
+            let h = fh
+            let tk = task
+            let ss = session
+            fh = nil
+            task = nil
+            session = nil
+            lock.unlock()
+            try? h?.close()
+            tk?.cancel()
+            // finishTasksAndInvalidate 不能在 delegate 回调里直接调（Apple 明写的一条），
+            // 而 close 多半就是从回调里进来的 ⇒ 挪出去半秒再做。不做这一步，这条流连同
+            // delegate（也就是这个 Streamer 自己）永不释放，贴几条链接就攒几条挂着的连接。
+            if let ss = ss {
+                DispatchQueue.global().asyncAfter(deadline: .now() + 0.5) { ss.finishTasksAndInvalidate() }
+            }
+        }
+
+        func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
+                        completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
+            guard let r = response as? HTTPURLResponse else {
+                close("对面回的不是 HTTP 响应，这条地址不像片子")
+                completionHandler(.cancel)
+                return
+            }
+            let ct = r.value(forHTTPHeaderField: "Content-Type") ?? "-"
+            lock.lock()
+            ctype = ct
+            t = r.expectedContentLength
+            lock.unlock()
+            if r.statusCode != 200 {
+                close("这条链接回 HTTP \(r.statusCode)")
+                completionHandler(.cancel)
+                return
+            }
+            // 只认这三类：片子直链（video/*）、通用二进制流、mp4 的应用型。
+            // text/html 多半是把分享页链接贴上来了——那种页面本身不是视频，硬下只会拿到一条网页
+            let ok = ct.hasPrefix("video/") || ct == "application/octet-stream" || ct == "application/mp4"
+            if !ok {
+                close("这条链接给的是 \(ct)，不像一条视频直链（分享页链接不算）")
+                completionHandler(.cancel)
+                return
+            }
+            completionHandler(.allow)
+        }
+
+        func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+            lock.lock()
+            var over = false
+            if let h = fh {
+                do {
+                    try h.write(contentsOf: data)
+                } catch {
+                    lock.unlock()
+                    close("临时件写不下去了：\(error.localizedDescription)")
+                    dataTask.cancel()
+                    return
+                }
+                w += Int64(data.count)
+            }
+            lastAt = DispatchTime.now().uptimeNanoseconds
+            if t > 0, w > t { over = true }
+            let (ww, tt) = (w, t)
+            lock.unlock()
+            // 到的字节比报的长度还多＝对面边报长度边改口，mp4 的尾巴会被写歪，reader 到时读不出轨道
+            if over {
+                close("到的字节比 Content-Length 还多（\(ww) > \(tt)），这条链接不老实")
+                dataTask.cancel()
+            }
+        }
+
+        func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+            if let e = error {
+                close("这条链接断了：\(e.localizedDescription)")
+                return
+            }
+            close()
+        }
+    }
+
     /// 只读归档开头那一小段：SWPM＋头长＋JSON 头，里面写着这一份的版本号和载荷 sha。
     /// 用途是在搬 566 MB 之前先认一下这条源上是不是清单里那一份：PC 上那台要是还挂着旧的，
     /// 用户看到的就是「下完一遍又一遍」。Range 只取 16 KB；对面不认 Range 就边收边掐，最多收几百字节。

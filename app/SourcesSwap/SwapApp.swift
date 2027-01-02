@@ -95,6 +95,10 @@ struct SwapCastSlot {
 struct SwapContentView: View {
     @State private var facts: [String] = []
     @State private var videoURL: URL?
+    /// ②的第二条来路：贴一条视频直链。linkText＝输入框，stream＝那条还在下的流（nil＝没贴过或已收尾）
+    @State private var linkText = ""
+    @State private var linkNote = ""
+    @State private var stream: SwapStore.Streamer?
     @State private var picking: String = ""          // "target" / "replace" / "video"：谁的选片器开着
     @State private var pickSlot = 0                  // 选片器回来落到目标表哪一位
     @State private var running = false
@@ -238,6 +242,31 @@ struct SwapContentView: View {
                         }
                         .buttonStyle(.bordered)
                         .disabled(castLocked)
+
+                        // ②的另一条来路：不从相册挑，贴一条直链，边下边看。
+                        // 落盘是落的（reader 只吃本地可读文件），但不用等整份下完——
+                        // 头几 MB 到位、轨道读得出来就开跑，那一段的等法在 SwapPreview.waitReadable
+                        HStack {
+                            TextField("或贴一条视频直链 https://…/x.mp4", text: $linkText)
+                                .textInputAutocapitalization(.never)
+                                .autocorrectionDisabled()
+                                .font(.footnote)
+                            Button("贴链接边下边看") { useLink() }
+                                .buttonStyle(.bordered)
+                                .disabled(castLocked || linkText.trimmingCharacters(in: .whitespaces).isEmpty)
+                        }
+                        if !linkNote.isEmpty {
+                            HStack {
+                                Text(linkNote).font(.caption2).textSelection(.enabled)
+                                Spacer()
+                                if stream?.growing == true {
+                                    Button("停这条链接") { stopLink() }.buttonStyle(.bordered)
+                                }
+                            }
+                        }
+                        Text("直链才算：分享页那种链接（点进去是网页的）不算｜索引压在文件尾的片子（非 faststart）要等整份下完才读得出轨道｜"
+                             + "预览不等下完，出片要等｜拖过头会弹回已下到的那一秒")
+                            .font(.caption2).textSelection(.enabled)
 
                         Picker("算力单元", selection: $unitIdx) {
                             ForEach(0 ..< Self.units.count, id: \.self) { i in
@@ -439,6 +468,13 @@ struct SwapContentView: View {
                 SwapPickerHost(kind: .video) { url, err in
                     picking = ""
                     if let u = url {
+                        // 从相册另挑一条＝不要链接那一条了。cancel() 里是同步关句柄的，
+                        // 回到这儿已经不会再往那个文件写字节，下面 reclaim 才敢直接删它
+                        if let s = stream, s.dst != u {
+                            s.cancel()
+                            stream = nil
+                            linkNote = "改挑相册里那条：上一条链接的下载停了｜\(s.line())"
+                        }
                         let reclaimed = reclaimOldPicks(keep: u)
                         videoURL = u
                         SwapJournal.line("选了视频 \(u.lastPathComponent)"
@@ -672,6 +708,19 @@ struct SwapContentView: View {
             SwapJournal.line("开始被挡：\(v.lastPathComponent) 这份副本不在了，要重新选")
             return
         }
+        if let s = streamFor(v), s.growing {
+            // 预览能边下边看是因为它只往前读；出片这一趟要从头读到尾、还要倒回去做预检那一遍，
+            // 文件在半路会长出新的尾巴，reader 撞过一次 EOF 就认定到顶了。所以这一版出片要等下完。
+            result = "这条链接还在下（\(s.line())）：出片要等它下完再点开始换脸，预览不用等"
+            SwapJournal.line("开始整片被挡：链接没下完 \(s.line())")
+            return
+        }
+        if let s = streamFor(v), !s.note.isEmpty {
+            // 断在半路的链接：这份临时件只有一段，硬出只会出一条短片，看着像「换脸把片子换短了」
+            result = "这条链接没收尾：\(s.note)（\(s.line())）——重新贴一次再出片"
+            SwapJournal.line("开始整片被挡：\(result)")
+            return
+        }
         running = true
         result = ""
         outURL = nil
@@ -825,6 +874,49 @@ struct SwapContentView: View {
         return ""
     }
 
+    // MARK: - 贴链接（边下边看）
+
+    /// ②的第二条来路：起一条流把链接的字节一段段写进沙盒临时件，然后把 ②那一条指过去。
+    /// 之后全走原路——预览吃的还是「一个本地文件」，只是它还在长；那点特殊处理在 SwapPreview
+    /// （等轨道读得出来、读到空帧不等于片尾、拖滑杆夹到已下到的那一秒）。
+    /// 目标表齐了就顺手开预览；缺表就只挂上这一条，等补完再点开始预览。
+    private func useLink() {
+        let raw = linkText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let u = URL(string: raw), u.scheme == "http" || u.scheme == "https" else {
+            linkNote = "这不像一条链接：得是 http(s):// 开头的视频直链（分享页那种点进去是网页的不算）"
+            return
+        }
+        if let s = stream, s.growing { s.cancel() }
+        let name = "swap_video_link_\(Int(Date().timeIntervalSince1970 * 1000)).mp4"
+        let dst = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true).appendingPathComponent(name)
+        let st = SwapStore.Streamer(to: dst)
+        let why = st.start(u)
+        guard why.isEmpty else { linkNote = why; return }
+        stream = st
+        videoURL = dst
+        let bytes = reclaimOldPicks(keep: dst)
+        linkNote = "开下了 \(u.host ?? "?")｜\(st.line())｜还掉旧副本 \(bytes / 1_048_576) MB"
+        SwapJournal.line("贴链接边下边读 host=\(u.host ?? "?") → \(name)｜\(linkNote)")
+        if previewBlock.isEmpty {
+            togglePreview()
+        } else {
+            linkNote += "｜预览没自动开：\(previewBlock)"
+        }
+    }
+
+    private func stopLink() {
+        guard let s = stream else { return }
+        s.cancel()
+        linkNote = "这条链接停了｜\(s.line())｜临时件留在 \(s.dst.lastPathComponent)"
+        SwapJournal.line("停链接：\(linkNote)")
+    }
+
+    /// 只有当前挂着的那条流正好在下这一条片子，才把「它还在长」这件事递进引擎
+    private func streamFor(_ v: URL) -> SwapStore.Streamer? {
+        guard let s = stream, s.dst == v else { return nil }
+        return s
+    }
+
     private func togglePreview() {
         let eng = SwapContentView.engine
         if pv.on {
@@ -850,7 +942,7 @@ struct SwapContentView: View {
         c.units = Self.units[unitIdx].1
         c.unitsTxt = Self.units[unitIdx].0
         SwapCast.release()
-        let reject = eng.start(video: v, members: plan.members, cfg: c)
+        let reject = eng.start(video: v, members: plan.members, cfg: c, stream: streamFor(v))
         if !reject.isEmpty {
             pv.status = reject
             SwapJournal.line("预览 开始被挡：\(reject)")
