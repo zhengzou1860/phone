@@ -93,6 +93,9 @@ struct SwapCastSlot {
 /// 选片、开始换脸这一摊的状态。界面上不摆处理过程流水（0.25 起按他令撤掉），
 /// 跑起来的实况只落在磁盘流水里、由「发到电脑」整份交出去；后台线程不许直接碰 SwiftUI 的 @State。
 struct SwapContentView: View {
+    /// 开屏扫临时件只扫一次：`fullScreenCover` 收场也会再触发一次 onAppear，扫第二次就把人刚挑好、
+    /// 还没出片的那份吃掉了
+    private static var tmpSwept = false
     @State private var facts: [String] = []
     @State private var videoURL: URL?
     /// ②的第二条来路：贴一条视频直链。linkText＝输入框，stream＝那条还在下的流（nil＝没贴过或已收尾）
@@ -262,10 +265,15 @@ struct SwapContentView: View {
                                 if stream?.growing == true {
                                     Button("停这条链接") { stopLink() }.buttonStyle(.bordered)
                                 }
+                                if stream != nil {
+                                    Button("删这条临时片") { dropLinkTmp() }.buttonStyle(.bordered)
+                                }
                             }
                         }
                         Text("直链才算：分享页那种链接（点进去是网页的）不算｜索引压在文件尾的片子（非 faststart）要等整份下完才读得出轨道｜"
-                             + "预览不等下完，出片要等｜拖过头会弹回已下到的那一秒")
+                             + "预览不等下完，出片要等｜拖过头会弹回已下到的那一秒｜"
+                             + "下的那份落在沙盒临时件里：出片跑完自动还、换一条也自动还，"
+                             + "只预览没出片的点「删这条临时片」，这一版起开 app 还会先扫一遍上次剩的")
                             .font(.caption2).textSelection(.enabled)
 
                         Picker("算力单元", selection: $unitIdx) {
@@ -402,6 +410,17 @@ struct SwapContentView: View {
             .onAppear {
                 facts = SwapFacts.lines()
                 idents = SwapIdents.list()
+                // 上一次退出时留在 tmp 的那批（相册选片副本＋贴链接下的那份）这次进来就该没了。
+                // 出片跑完会还输入、换一条会还旧的，唯独「只预览没出片就退出」那一条路没人管——
+                // 沙盒那条临时片能留到下次开 app，手机存储里那条片子（可能几百 MB）就一直躺着。
+                // keep 给一条不可能存在的路径＝整批都算旧的
+                if !Self.tmpSwept {
+                    Self.tmpSwept = true
+                    let bytes = reclaimOldPicks(keep: URL(fileURLWithPath: "/__none__"))
+                    if bytes > 0 {
+                        SwapJournal.line("开屏清扫：还掉上次留下的视频临时件 \(String(format: "%.1f", Double(bytes) / 1_048_576)) MB")
+                    }
+                }
                 let mirror = pv
                 let eng = SwapContentView.engine
                 eng.render = { img in mirror.img = img }
@@ -907,8 +926,36 @@ struct SwapContentView: View {
     private func stopLink() {
         guard let s = stream else { return }
         s.cancel()
-        linkNote = "这条链接停了｜\(s.line())｜临时件留在 \(s.dst.lastPathComponent)"
+        linkNote = "这条链接停了｜\(s.line())｜临时件留在 \(s.dst.lastPathComponent)（要清掉点「删这条临时片」）"
         SwapJournal.line("停链接：\(linkNote)")
+    }
+
+    /// 把贴链接落的那份临时片删干净。预览或出片正开着它时不删：reader 还在那上面读，
+    /// 删了下一格只会被认成「片尾」，看着像换脸把片子跑短了
+    private func dropLinkTmp() {
+        guard let s = stream else { return }
+        if pv.on || running {
+            linkNote = "预览或出片还跑着这一条：先停下来再删临时片"
+            return
+        }
+        s.cancel()
+        let name = s.dst.lastPathComponent
+        if !FileManager.default.fileExists(atPath: s.dst.path) {
+            // 出片跑完那一趟已经把这份输入还掉了（跑完就删），这儿只剩界面上还挂着这条流
+            if videoURL == s.dst { videoURL = nil }
+            stream = nil
+            linkNote = "临时片早没了：\(name)（出片跑完那一步已经还掉）"
+            SwapJournal.line("删链接临时片：\(linkNote)")
+            return
+        }
+        let mb = Double((try? s.dst.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0) / 1_048_576
+        var why = ""
+        do { try FileManager.default.removeItem(at: s.dst) } catch { why = String(describing: error) }
+        if videoURL == s.dst { videoURL = nil }
+        stream = nil
+        linkNote = why.isEmpty ? "临时片删了 \(name)（还回 \(String(format: "%.1f", mb)) MB）"
+                               : "临时片没删掉 \(name)：\(why)"
+        SwapJournal.line("删链接临时片：\(linkNote)")
     }
 
     /// 只有当前挂着的那条流正好在下这一条片子，才把「它还在长」这件事递进引擎
